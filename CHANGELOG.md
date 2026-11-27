@@ -23,6 +23,7 @@ retroactive.
 
 ## [Unreleased]
 
+- **`[OPTIONS] DW_BACKEND` names where `FLOW_ROUTING DYNWAVE` runs.** It takes `CPU`, `AUTO` (the default), `OMP`, `CUDA`, `HIP` or `SYCL` in any case, through the input file, the options API, the `.inp` and GeoPackage writers, and the `OPENSWMM_DW_BACKEND` environment variable, which overrides it (an unrecognised value acts as `CPU`). There is no device dynamic wave solver yet: every value runs the CPU solver, and `OMP`, `CUDA`, `HIP` or `SYCL` add WARNING 111 saying so. Results are unchanged, and a model without the key runs as before. `DwBackendOption.*`.
 - **`[TEMPERATURE] INTERPOLATION LEGACY | CONTINUOUS` chooses how a climate file's daily extremes become
   hourly temperatures.** The SWMM 5 sinusoids end each night at the current day's minimum and restart at
   midnight from the next day's, so consecutive days with different minima meet with a step: Lawrence MA's
