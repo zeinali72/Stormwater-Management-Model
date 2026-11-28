@@ -32,6 +32,12 @@
  *          elements; a kernel scatters them into the block. execute() then downloads the public
  *          state in one copy.
  *
+ *          The conduit kernels (link geometry, momentum) run over the conduits grouped by the
+ *          branches they take: the conduits that set an outfall's depth, then by section shape,
+ *          then without and with offsets, ascending within a group, so that the threads of a GPU
+ *          warp mostly take the same branches. Each conduit writes only its own elements and reads
+ *          the node state the previous kernel left, so the order changes no result.
+ *
  * @see ../DwKernels.hpp, ../DwDeviceMarcher.hpp
  * @ingroup engine_hydraulics
  *
@@ -49,14 +55,17 @@
 #include "../DwKernels.hpp"
 #include "../../../2d/gpu/KokkosTypes.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <iterator>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -160,6 +169,18 @@ std::size_t aligned(std::size_t n) {
     return (n + kAlign - 1) / kAlign * kAlign;
 }
 
+/// A device copy of a host list of indices; one element when the list is empty.
+Ints deviceList(const char* label, const std::vector<int>& list) {
+    Ints d(Kokkos::view_alloc(std::string(label), Kokkos::WithoutInitializing),
+           list.empty() ? 1 : list.size());
+    if (!list.empty())
+        Kokkos::deep_copy(
+            Kokkos::View<int*, MemSpace, Kokkos::MemoryUnmanaged>(d.data(), list.size()),
+            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(list.data(),
+                                                                                 list.size()));
+    return d;
+}
+
 /// The kDwPull* bit of a solver-only group; 0 for the others.
 unsigned pullBit(Group g) {
     switch (g) {
@@ -224,6 +245,7 @@ private:
     Ints outfall_nodes_;        ///< nodes whose depth a conduit sets, ascending
     int n_outfall_nodes_ = 0;   ///< entries of outfall_nodes_
     std::vector<int> outfalls_; ///< every OUTFALL node, ascending (Sync::Outfalls)
+    Ints conduit_order_;        ///< the conduits grouped by kind, for the conduit kernels
 
     Pinned stage_;    ///< [node lateral inflows][Delta...], on the host
     Bytes stage_dev_; ///< the same, on the device
@@ -435,14 +457,22 @@ void KokkosDwMarcher::uploadAll(const step::Arrays& h) {
             outfalls_.push_back(i);
     }
     n_outfall_nodes_ = static_cast<int>(linked.size());
-    outfall_nodes_ =
-        Ints(Kokkos::view_alloc(std::string("dw_outfall_nodes"), Kokkos::WithoutInitializing),
-             linked.empty() ? 1 : linked.size());
-    if (!linked.empty())
-        Kokkos::deep_copy(Kokkos::View<int*, MemSpace, Kokkos::MemoryUnmanaged>(
-                              outfall_nodes_.data(), linked.size()),
-                          Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
-                              linked.data(), linked.size()));
+    outfall_nodes_ = deviceList("dw_outfall_nodes", linked);
+
+    // The conduits by kind: those that set an outfall's depth first, then by section shape, then
+    // without and with offsets; ascending within a kind.
+    const auto nc = static_cast<std::size_t>(d_.n_conduits);
+    std::vector<std::uint8_t> sets_outfall(nc, 0);
+    for (const int i : linked)
+        sets_outfall[static_cast<std::size_t>(h.node_outfall_link[i])] = 1;
+    std::vector<int> order(nc);
+    std::iota(order.begin(), order.end(), 0);
+    const auto kind = [&](int c) {
+        const auto uc = static_cast<std::size_t>(c);
+        return std::tuple(sets_outfall[uc] == 0, h.conduit_shape[c], h.conduit_has_offset[c]);
+    };
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return kind(a) < kind(b); });
+    conduit_order_ = deviceList("dw_conduit_order", order);
 }
 
 void KokkosDwMarcher::stageField(const Field& f, const void* host, const unsigned char* ref,
@@ -580,9 +610,10 @@ void KokkosDwMarcher::download(std::size_t begin, std::size_t end) {
 
 void KokkosDwMarcher::linkGeometry() {
     const step::Arrays D = d_;
+    const int* const order = conduit_order_.data();
     Kokkos::parallel_for(
         "dw_link_geometry", Range(0, D.n_conduits),
-        KOKKOS_LAMBDA(const int c) { step::linkGeometry(D, c); });
+        KOKKOS_LAMBDA(const int k) { step::linkGeometry(D, order[k]); });
 }
 
 void KokkosDwMarcher::initNodes() {
@@ -627,9 +658,10 @@ void KokkosDwMarcher::bypass() {
 
 void KokkosDwMarcher::momentum(double dt, int iteration) {
     const step::Arrays D = d_;
+    const int* const order = conduit_order_.data();
     Kokkos::parallel_for(
         "dw_momentum", Range(0, D.n_conduits),
-        KOKKOS_LAMBDA(const int c) { step::conduitMomentum(D, c, dt, iteration); });
+        KOKKOS_LAMBDA(const int k) { step::conduitMomentum(D, order[k], dt, iteration); });
 }
 
 DwDeviceResult KokkosDwMarcher::execute(const DwDeviceStep& step) {
