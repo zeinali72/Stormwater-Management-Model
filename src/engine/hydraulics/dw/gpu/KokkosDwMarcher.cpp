@@ -36,7 +36,10 @@
  *          branches they take: the conduits that set an outfall's depth, then by section shape,
  *          then without and with offsets, ascending within a group, so that the threads of a GPU
  *          warp mostly take the same branches. Each conduit writes only its own elements and reads
- *          the node state the previous kernel left, so the order changes no result.
+ *          the node state the previous kernel left, so the order changes no result. The momentum
+ *          kernel also sets each outfall's depth, in the thread of the conduit that sets it and
+ *          from that conduit's flow of this iteration: under DYNWAVE that conduit is the outfall's
+ *          only one, so no other thread reads the depth before the next iteration.
  *
  * @see ../DwKernels.hpp, ../DwDeviceMarcher.hpp
  * @ingroup engine_hydraulics
@@ -221,7 +224,6 @@ public:
     void initNodes();
     void gatherNodeFlows();
     int nodeDepths(double dt, int iteration);
-    void outfallDepths();
     void bypass();
     void startStep(bool derive, std::size_t deltas);
     void scatter(std::size_t first, std::size_t count);
@@ -242,10 +244,10 @@ private:
     Bytes block_;               ///< every device array
     Pinned mirror_;             ///< what the device holds, on the host
     step::Arrays d_{};          ///< every pointer is into block_
-    Ints outfall_nodes_;        ///< nodes whose depth a conduit sets, ascending
-    int n_outfall_nodes_ = 0;   ///< entries of outfall_nodes_
+    int n_outfall_nodes_ = 0;   ///< outfalls whose depth a conduit sets
     std::vector<int> outfalls_; ///< every OUTFALL node, ascending (Sync::Outfalls)
     Ints conduit_order_;        ///< the conduits grouped by kind, for the conduit kernels
+    Ints order_outfall_;        ///< the outfall conduit_order_[k] sets, for k < n_outfall_nodes_
 
     Pinned stage_;    ///< [node lateral inflows][Delta...], on the host
     Bytes stage_dev_; ///< the same, on the device
@@ -446,7 +448,7 @@ void KokkosDwMarcher::uploadAll(const step::Arrays& h) {
     Kokkos::deep_copy(DevBytes(block_.data(), block_.extent(0)),
                       PinnedBytes(mirror_.data(), mirror_.extent(0)));
 
-    // Node lists: the outfalls a conduit sets (the outfall boundary kernel), and every outfall.
+    // Node lists: the outfalls a conduit sets, and every outfall.
     const int nn = d_.n_nodes;
     std::vector<int> linked;
     outfalls_.clear();
@@ -457,7 +459,6 @@ void KokkosDwMarcher::uploadAll(const step::Arrays& h) {
             outfalls_.push_back(i);
     }
     n_outfall_nodes_ = static_cast<int>(linked.size());
-    outfall_nodes_ = deviceList("dw_outfall_nodes", linked);
 
     // The conduits by kind: those that set an outfall's depth first, then by section shape, then
     // without and with offsets; ascending within a kind.
@@ -473,6 +474,21 @@ void KokkosDwMarcher::uploadAll(const step::Arrays& h) {
     };
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return kind(a) < kind(b); });
     conduit_order_ = deviceList("dw_conduit_order", order);
+
+    // The momentum thread of the conduit that sets an outfall's depth sets it too. Under DYNWAVE
+    // that conduit is the outfall's only one (ERROR 141), so no other thread reads the depth
+    // before the next iteration. Those conduits lead the order: the k-th of them is order[k].
+    std::vector<int> outfall_of(nc, -1);
+    for (const int i : linked) {
+        const int j = h.node_outfall_link[i];
+        if (h.csr_row[i + 1] - h.csr_row[i] != 1 || h.csr_link[h.csr_row[i]] != j)
+            throw std::logic_error("dynamic wave device: an outfall has more than one conduit");
+        outfall_of[static_cast<std::size_t>(j)] = i;
+    }
+    std::vector<int> by_order(linked.size());
+    for (std::size_t k = 0; k < linked.size(); ++k)
+        by_order[k] = outfall_of[static_cast<std::size_t>(order[k])];
+    order_outfall_ = deviceList("dw_order_outfall", by_order);
 }
 
 void KokkosDwMarcher::stageField(const Field& f, const void* host, const unsigned char* ref,
@@ -641,14 +657,6 @@ int KokkosDwMarcher::nodeDepths(double dt, int iteration) {
     return unconverged;
 }
 
-void KokkosDwMarcher::outfallDepths() {
-    const step::Arrays D = d_;
-    const int* const nodes = outfall_nodes_.data();
-    Kokkos::parallel_for(
-        "dw_outfall_depths", Range(0, n_outfall_nodes_),
-        KOKKOS_LAMBDA(const int k) { step::outfallDepth(D, nodes[k]); });
-}
-
 void KokkosDwMarcher::bypass() {
     const step::Arrays D = d_;
     Kokkos::parallel_for(
@@ -659,9 +667,15 @@ void KokkosDwMarcher::bypass() {
 void KokkosDwMarcher::momentum(double dt, int iteration) {
     const step::Arrays D = d_;
     const int* const order = conduit_order_.data();
+    const int* const outfall = order_outfall_.data();
+    const int outfalls = n_outfall_nodes_;
     Kokkos::parallel_for(
-        "dw_momentum", Range(0, D.n_conduits),
-        KOKKOS_LAMBDA(const int k) { step::conduitMomentum(D, order[k], dt, iteration); });
+        "dw_momentum", Range(0, D.n_conduits), KOKKOS_LAMBDA(const int k) {
+            step::conduitMomentum(D, order[k], dt, iteration);
+            // outfall::setAllOutfallDepths for the outfall this conduit sets.
+            if (k < outfalls)
+                step::outfallDepth(D, outfall[k]);
+        });
 }
 
 DwDeviceResult KokkosDwMarcher::execute(const DwDeviceStep& step) {
@@ -689,8 +703,8 @@ DwDeviceResult KokkosDwMarcher::execute(const DwDeviceStep& step) {
             linkGeometry();
             momentum(step.dt, iterations);
             gatherNodeFlows();
-            // The structure callback and DWSolver::limitConduitLosses do nothing in scope.
-            outfallDepths();
+            // The structure callback and DWSolver::limitConduitLosses do nothing in scope, and the
+            // momentum kernel has set the outfall depths.
             const int unconverged = nodeDepths(step.dt, iterations);
             converged = (unconverged == 0);
             ++iterations;
