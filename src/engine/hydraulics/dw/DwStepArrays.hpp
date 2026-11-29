@@ -30,7 +30,8 @@
  *          (DWSolver::computeLinkGeometry), the momentum stage (DWSolver::momentumKernels) and
  *          the node stages (initNodeStates, gatherConduitNodeFlows, updateNodeDepthsTeam,
  *          findBypassedLinks), the outfall boundaries (outfall::setAllOutfallDepths) and the
- *          Courant step (DWSolver::getRoutingStep) read and write.
+ *          Courant step (DWSolver::getRoutingStep) read and write. Stats holds the per-element
+ *          statistics SWMMEngine::updateStatistics accumulates.
  *
  * @see DwKernels.hpp
  * @ingroup engine_hydraulics
@@ -119,6 +120,14 @@ struct Arrays {
     const double* node_sur_depth = nullptr;       ///< NodeData::sur_depth, ft
     const double* node_rpt_full_volume = nullptr; ///< NodeData::rpt_full_volume, ft3
     const int* node_degree = nullptr;             ///< NodeData::degree; negative upstream end
+    const double* node_full_volume = nullptr;     ///< NodeData::full_volume, ft3 (statistics)
+
+    // ---- node state at the step start (NodeData::save_hyd_state, save_lat_qual_state) ----
+    // Read by the statistics and the report output of the reduced path only, where the device
+    // forms them at the step start.
+    const double* node_old_held_volume = nullptr; ///< NodeData::old_held_volume, ft3
+    const double* node_old_inflow = nullptr;      ///< NodeData::old_inflow, cfs
+    const double* node_old_lat_flow = nullptr;    ///< NodeData::old_lat_flow, cfs
 
     // ---- conduits (static) ------------------------------------------------
     const int* conduit_link = nullptr;  ///< global link index of conduit c
@@ -149,11 +158,17 @@ struct Arrays {
     const double* conduit_q_limit = nullptr;             ///< LinkData::q_limit, cfs; 0 for none
     const std::uint8_t* conduit_has_flap_gate = nullptr; ///< LinkData::has_flap_gate
     const std::int8_t* conduit_direction = nullptr;      ///< LinkData::direction, +1 or -1
+    const double* conduit_q_full = nullptr; ///< ConduitData::q_full, per barrel, cfs (statistics)
+    const double* conduit_cd_length =
+        nullptr;                           ///< ConduitData::length, unlengthened, ft (statistics)
+    const double* conduit_slope = nullptr; ///< ConduitData::slope (statistics)
 
     // ---- conduit inputs of one routing step (read only by the loop) ---------
     const double* conduit_setting = nullptr;  ///< LinkData::setting; 0 when a rule closed it
     const double* conduit_old_flow = nullptr; ///< LinkData::old_flow, cfs
     const double* area_old = nullptr;         ///< midpoint area at the step start, ft2
+    const double* link_old_depth = nullptr;   ///< LinkData::old_depth, ft (report output)
+    const double* link_old_volume = nullptr;  ///< LinkData::old_volume, ft3 (report output)
 
     // ---- node state (one Picard iteration) --------------------------------
     double* node_depth = nullptr;               ///< NodeData::depth, ft
@@ -218,6 +233,50 @@ struct Arrays {
 
     // ---- shared tables ----------------------------------------------------
     Tables tables; ///< circular geometry tables and Amax
+};
+
+/// Number of flow classes LinkData::stat_flow_class keeps per link (LinkData::N_FLOW_CLASSES).
+inline constexpr int kFlowClasses = 7;
+
+/// The per-element statistics SWMMEngine::updateStatistics accumulates for a model in scope: the
+/// NodeData and LinkData stat_* arrays of the same name, indexed as Arrays (node i, conduit c,
+/// which is link c in scope). Plain pointers, as Arrays.
+struct Stats {
+    // ---- nodes ------------------------------------------------------------
+    double* node_sum_depth = nullptr;         ///< NodeData::stat_sum_depth
+    double* node_max_depth = nullptr;         ///< NodeData::stat_max_depth, ft
+    double* node_max_depth_date = nullptr;    ///< NodeData::stat_max_depth_date
+    double* node_max_overflow = nullptr;      ///< NodeData::stat_max_overflow, cfs
+    double* node_max_overflow_date = nullptr; ///< NodeData::stat_max_overflow_date
+    double* node_time_flooded = nullptr;      ///< NodeData::stat_time_flooded, s
+    double* node_vol_flooded = nullptr;       ///< NodeData::stat_vol_flooded, ft3
+    double* node_time_surcharged = nullptr;   ///< NodeData::stat_time_surcharged, s
+    double* node_max_lat_inflow = nullptr;    ///< NodeData::stat_max_lat_inflow, cfs, signed
+    double* node_max_total_inflow = nullptr;  ///< NodeData::stat_max_total_inflow, cfs
+    double* node_max_inflow_date = nullptr;   ///< NodeData::stat_max_inflow_date
+    double* node_lat_inflow_vol = nullptr;    ///< NodeData::stat_lat_inflow_vol, ft3
+    double* node_outfall_avg_flow = nullptr;  ///< NodeData::stat_outfall_avg_flow, cfs summed
+    double* node_outfall_max_flow = nullptr;  ///< NodeData::stat_outfall_max_flow, cfs
+    long* node_outfall_periods = nullptr;     ///< NodeData::stat_outfall_periods
+    double* node_max_rpt_depth = nullptr;     ///< NodeData::stat_max_rpt_depth, display units
+
+    // ---- conduits ---------------------------------------------------------
+    double* link_max_flow = nullptr;              ///< LinkData::stat_max_flow, cfs
+    double* link_max_flow_date = nullptr;         ///< LinkData::stat_max_flow_date
+    double* link_vol_flow = nullptr;              ///< LinkData::stat_vol_flow, ft3
+    double* link_max_veloc = nullptr;             ///< LinkData::stat_max_veloc, ft/s
+    double* link_max_filling = nullptr;           ///< LinkData::stat_max_filling
+    double* link_vol_dt = nullptr;                ///< LinkData::stat_vol_dt, ft3 s
+    double* link_flow_class = nullptr;            ///< LinkData::stat_flow_class, kFlowClasses each
+    double* link_time_full_both = nullptr;        ///< LinkData::stat_time_full_both, s
+    double* link_time_surcharged = nullptr;       ///< LinkData::stat_time_surcharged, s
+    double* link_time_full_upstream = nullptr;    ///< LinkData::stat_time_full_upstream, s
+    double* link_time_full_dnstream = nullptr;    ///< LinkData::stat_time_full_dnstream, s
+    double* link_time_capacity_limited = nullptr; ///< LinkData::stat_time_capacity_limited, s
+    double* link_norm_ltd = nullptr;              ///< LinkData::stat_norm_ltd, s
+    double* link_inlet_ctrl = nullptr;            ///< LinkData::stat_inlet_ctrl, s
+    int* link_flow_turn_sign = nullptr;           ///< LinkData::stat_flow_turn_sign
+    long* link_flow_turns = nullptr;              ///< LinkData::stat_flow_turns
 };
 
 } // namespace openswmm::dynwave::step

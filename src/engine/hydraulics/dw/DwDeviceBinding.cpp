@@ -26,7 +26,11 @@
  *          Courant step search on the marcher, called from DWSolver::execute and
  *          DWSolver::getRoutingStep; pullDeviceState() brings solver-only arrays back to the
  *          host; deviceStepAllowed() detaches the marcher when an input outside the scope
- *          appears during the run.
+ *          appears during the run. chooseReducedPath() decides whether the run takes the
+ *          reduced path, on which the step's host passes over the routing state run on the
+ *          device; syncHost() and leaveReducedPath() bring that state back to the host,
+ *          deviceStatistics() keeps the per-element statistics on the device, and
+ *          deviceOutput() forms the report-time results there.
  *
  * @see DwDeviceMarcher.hpp, ../DynamicWave.hpp
  * @ingroup engine_hydraulics
@@ -40,9 +44,15 @@
 #include "DwKernels.hpp"
 #include "../../core/ErrorCodes.hpp"
 #include "../../core/SimulationContext.hpp"
+#include "../../core/UnitConversion.hpp"
+#include "../../transport/components/ReactionModule/ReactionLegacyBinding.hpp"
+#include "../../../../include/openswmm/plugin_sdk/SimulationSnapshot.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -213,6 +223,10 @@ step::Arrays DWSolver::deviceArrays(SimulationContext& ctx) {
     A.node_sur_depth = nd.sur_depth.data();
     A.node_rpt_full_volume = nd.rpt_full_volume.data();
     A.node_degree = nd.degree.data();
+    A.node_full_volume = nd.full_volume.data();
+    A.node_old_held_volume = nd.old_held_volume.data();
+    A.node_old_inflow = nd.old_inflow.data();
+    A.node_old_lat_flow = nd.old_lat_flow.data();
 
     A.conduit_link = tile_uj_.data();
     A.conduit_n1 = tile_n1_.data();
@@ -242,9 +256,14 @@ step::Arrays DWSolver::deviceArrays(SimulationContext& ctx) {
     A.conduit_q_limit = tile_q_limit_.data();
     A.conduit_has_flap_gate = tile_has_flap_gate_.data();
     A.conduit_direction = tile_direction_.data();
+    A.conduit_q_full = ctx.link_subtypes.conduits.q_full.data();
+    A.conduit_cd_length = ctx.link_subtypes.conduits.length.data();
+    A.conduit_slope = ctx.link_subtypes.conduits.slope.data();
 
     A.conduit_setting = ctx.links.setting.data();
     A.conduit_old_flow = ctx.links.old_flow.data();
+    A.link_old_depth = ctx.links.old_depth.data();
+    A.link_old_volume = ctx.links.old_volume.data();
 
     A.node_depth = ctx.nodes.depth.data();
     A.node_head = ctx.nodes.head.data();
@@ -271,8 +290,50 @@ step::Arrays DWSolver::deviceArrays(SimulationContext& ctx) {
     return A;
 }
 
+step::Stats DWSolver::statArrays(SimulationContext& ctx) {
+    auto& nd = ctx.nodes;
+    auto& lk = ctx.links;
+    step::Stats S;
+    S.node_sum_depth = nd.stat_sum_depth.data();
+    S.node_max_depth = nd.stat_max_depth.data();
+    S.node_max_depth_date = nd.stat_max_depth_date.data();
+    S.node_max_overflow = nd.stat_max_overflow.data();
+    S.node_max_overflow_date = nd.stat_max_overflow_date.data();
+    S.node_time_flooded = nd.stat_time_flooded.data();
+    S.node_vol_flooded = nd.stat_vol_flooded.data();
+    S.node_time_surcharged = nd.stat_time_surcharged.data();
+    S.node_max_lat_inflow = nd.stat_max_lat_inflow.data();
+    S.node_max_total_inflow = nd.stat_max_total_inflow.data();
+    S.node_max_inflow_date = nd.stat_max_inflow_date.data();
+    S.node_lat_inflow_vol = nd.stat_lat_inflow_vol.data();
+    S.node_outfall_avg_flow = nd.stat_outfall_avg_flow.data();
+    S.node_outfall_max_flow = nd.stat_outfall_max_flow.data();
+    S.node_outfall_periods = nd.stat_outfall_periods.data();
+    S.node_max_rpt_depth = nd.stat_max_rpt_depth.data();
+    S.link_max_flow = lk.stat_max_flow.data();
+    S.link_max_flow_date = lk.stat_max_flow_date.data();
+    S.link_vol_flow = lk.stat_vol_flow.data();
+    S.link_max_veloc = lk.stat_max_veloc.data();
+    S.link_max_filling = lk.stat_max_filling.data();
+    S.link_vol_dt = lk.stat_vol_dt.data();
+    static_assert(step::kFlowClasses == LinkData::N_FLOW_CLASSES,
+                  "step::kFlowClasses must match LinkData::N_FLOW_CLASSES");
+    S.link_flow_class = lk.stat_flow_class.data();
+    S.link_time_full_both = lk.stat_time_full_both.data();
+    S.link_time_surcharged = lk.stat_time_surcharged.data();
+    S.link_time_full_upstream = lk.stat_time_full_upstream.data();
+    S.link_time_full_dnstream = lk.stat_time_full_dnstream.data();
+    S.link_time_capacity_limited = lk.stat_time_capacity_limited.data();
+    S.link_norm_ltd = lk.stat_norm_ltd.data();
+    S.link_inlet_ctrl = lk.stat_inlet_ctrl.data();
+    S.link_flow_turn_sign = lk.stat_flow_turn_sign.data();
+    S.link_flow_turns = lk.stat_flow_turns.data();
+    return S;
+}
+
 DwDeviceLink::DwDeviceLink(const DwDeviceLink& other) {
-    if (other.marcher && other.current && other.host_groups != kDwPullAll)
+    if (other.marcher && other.current &&
+        (other.host_groups != kDwPullAll || (other.reduced && other.host_stale)))
         throw std::logic_error(
             "copy of a dynamic wave solver whose state is on the device; pull it first");
 }
@@ -343,7 +404,7 @@ void DWSolver::attachDeviceMarcher(std::shared_ptr<IDwDeviceMarcher> marcher,
     device_.marcher = std::move(marcher);
 }
 
-bool DWSolver::deviceStepAllowed(SimulationContext& ctx) {
+const char* DWSolver::deviceUncovered(const SimulationContext& ctx) {
     const char* why = nullptr;
     for (std::size_t i = 0; i < ctx.coupled_node.size() && !why; ++i)
         if (ctx.coupled_node[i])
@@ -366,8 +427,18 @@ bool DWSolver::deviceStepAllowed(SimulationContext& ctx) {
     for (std::size_t r = 0; r < gw.size() && !why; ++r)
         if (gw[r])
             why = "an aquifer-coupled conduit";
+    return why;
+}
+
+bool DWSolver::deviceStepAllowed(SimulationContext& ctx) {
+    const char* why = deviceUncovered(ctx);
     if (!why)
         return true;
+    // beforeDeviceStep leaves the reduced path before the host passes it skips; arriving here on
+    // it would run the CPU loop on a state the host never rolled.
+    if (device_.reduced)
+        throw std::logic_error(std::string("dynamic wave device: ") + why +
+                               " appeared during a step on the reduced path");
 
     std::string token = device_.marcher->label();
     for (char& c : token)
@@ -385,6 +456,9 @@ int DWSolver::executeOnDevice(SimulationContext& ctx, double dt, bool& converged
     step.dt = dt;
     step.max_trials = max_trials;
     step.upload_all = !device_.current;
+    step.reduced = device_.reduced;
+    step.compare = !device_.reduced || device_.host_written;
+    step.stats = statArrays(ctx);
     // swmm_node_set_head_boundary can make an outfall FIXED at a new stage during the run; the
     // marcher uploads the rows that changed.
     const auto& outs = ctx.node_subtypes.outfalls;
@@ -402,6 +476,11 @@ int DWSolver::executeOnDevice(SimulationContext& ctx, double dt, bool& converged
         throw std::runtime_error(std::string("dynamic wave device loop failed: ") +
                                  (r.error ? r.error : "unknown error"));
     device_.host_groups = r.pulled;
+    if (device_.reduced) {
+        device_.host_stale = true;
+        device_.host_written = false;
+        device_.diverged = r.diverged;
+    }
     converged = r.converged;
     return r.iterations;
 }
@@ -412,7 +491,9 @@ void DWSolver::courantStepOnDevice(SimulationContext& ctx, double fixed_step, do
     in.fixed_step = fixed_step;
     in.courant_factor = courant_factor;
     in.upload_all = !device_.current;
+    in.compare = !device_.reduced || device_.host_written;
     in.host = deviceArrays(ctx);
+    in.stats = statArrays(ctx);
     const DwCourantResult r = device_.marcher->courantStep(in);
     if (!r.ok)
         throw std::runtime_error(std::string("dynamic wave device Courant step failed: ") +
@@ -424,6 +505,159 @@ void DWSolver::courantStepOnDevice(SimulationContext& ctx, double fixed_step, do
     dt_min = r.dt;
     min_link = r.link;
     min_node = r.node;
+}
+
+static std::string reducedPathRefusal(const SimulationContext& ctx) {
+    const auto& o = ctx.options;
+    if (o.rpt_averages)
+        return "REPORT AVERAGES";
+    if (o.skip_steady_state)
+        return "SKIP_STEADY_STATE";
+    if (!ctx.events.empty())
+        return "[EVENTS]";
+    if (ctx.n_pollutants() > 0 || ctx.n_reported_species() > 0 ||
+        (!o.ignore_quality &&
+         (o.water_age || o.heat_transport || transport::legacyReactionsActive(ctx))))
+        return "water quality";
+    if (!ctx.files.outflows_path.empty())
+        return "SAVE OUTFLOWS";
+    const auto& aq = ctx.subcatches.gw_aquifer;
+    if (std::any_of(aq.begin(), aq.end(), [](int a) { return a >= 0; }))
+        return "groundwater";
+    if (const char* trace = std::getenv("SWMM_TRACE_RSTEP"); trace && *trace)
+        return "SWMM_TRACE_RSTEP";
+    return {};
+}
+
+void DWSolver::chooseReducedPath(const SimulationContext& ctx, const char* engine_reader) {
+    device_.reduced = false;
+    device_.host_stale = false;
+    device_.host_written = false;
+    if (!device_.marcher)
+        return;
+    const std::string why = engine_reader ? std::string(engine_reader) : reducedPathRefusal(ctx);
+    device_.reduced = why.empty();
+    if (device_.reduced)
+        std::fprintf(stderr, "[openswmm DW] reduced path: the routing state stays on the "
+                             "device between host reads\n");
+    else
+        std::fprintf(stderr,
+                     "[openswmm DW] per-step path: %s reads the routing state every "
+                     "step\n",
+                     why.c_str());
+}
+
+void DWSolver::syncHost(SimulationContext& ctx, bool written) {
+    if (!device_.marcher || !device_.reduced)
+        return;
+    if (device_.host_stale) {
+        DwDeviceSync request;
+        request.host = deviceArrays(ctx);
+        request.stats = statArrays(ctx);
+        const DwDeviceResult r = device_.marcher->sync(request);
+        if (!r.ok)
+            throw std::runtime_error(std::string("dynamic wave device state download failed: ") +
+                                     (r.error ? r.error : "unknown error"));
+        device_.host_stale = false;
+    }
+    if (written)
+        device_.host_written = true;
+}
+
+void DWSolver::leaveReducedPath(SimulationContext& ctx) {
+    if (!device_.marcher || !device_.reduced)
+        return;
+    syncHost(ctx, true);
+    // The mirror now holds what the host holds; every later step compares and downloads it all.
+    device_.reduced = false;
+    device_.host_written = false;
+}
+
+void DWSolver::beforeDeviceStep(SimulationContext& ctx, const char* engine_reader) {
+    if (!device_.marcher || !device_.reduced)
+        return;
+    if (const char* why = engine_reader ? engine_reader : deviceUncovered(ctx)) {
+        std::fprintf(stderr, "[openswmm DW] per-step path from here: %s\n", why);
+        leaveReducedPath(ctx);
+        return;
+    }
+    // SWMMEngine::applyForcings reads and writes link flows and settings on the host.
+    const auto& f = ctx.forcing;
+    const auto forced = [](ForcingMode m) { return m != ForcingMode::NONE; };
+    if (std::any_of(f.link_flow_mode.begin(), f.link_flow_mode.end(), forced) ||
+        std::any_of(f.link_setting_mode.begin(), f.link_setting_mode.end(), forced))
+        syncHost(ctx, true);
+}
+
+bool DWSolver::deviceOutput(SimulationContext& ctx, double weight, bool values) {
+    if (!device_.marcher || !device_.reduced)
+        return false;
+    const auto du = ucf::DisplayUnits::from(ctx.options);
+    DwDeviceOutput request;
+    request.weight = weight;
+    request.length = du.length;
+    request.flow = du.flow;
+    request.volume = du.volume;
+    request.signed_heads = ctx.options.report_signed_heads;
+    if (values) {
+        device_.output.resize(static_cast<std::size_t>(kDwNodeOutputs) * n_nodes_ +
+                              static_cast<std::size_t>(kDwLinkOutputs) * n_conduits_);
+        request.values = device_.output.data();
+    }
+    const DwDeviceResult r = device_.marcher->output(request);
+    if (!r.ok)
+        throw std::runtime_error(std::string("dynamic wave device report output failed: ") +
+                                 (r.error ? r.error : "unknown error"));
+    return true;
+}
+
+float DWSolver::deviceStoredVolume() const noexcept {
+    // SWMMEngine::postOutputSnapshot's REAL4 sum, node volumes then link volumes, in index order.
+    const auto nn = static_cast<std::size_t>(n_nodes_);
+    const auto nc = static_cast<std::size_t>(n_conduits_);
+    const float* node_volume = device_.output.data() + 2 * nn;
+    const float* link_volume =
+        device_.output.data() + static_cast<std::size_t>(kDwNodeOutputs) * nn + 3 * nc;
+    float total = 0.0f;
+    for (std::size_t i = 0; i < nn; ++i)
+        total += node_volume[i];
+    for (std::size_t c = 0; c < nc; ++c)
+        total += link_volume[c];
+    return total;
+}
+
+void DWSolver::fillDeviceOutput(NodeSnapshot& nodes, LinkSnapshot& links) const {
+    const auto nn = static_cast<std::size_t>(n_nodes_);
+    const auto nc = static_cast<std::size_t>(n_conduits_);
+    const float* v = device_.output.data();
+    std::vector<double>* node_fields[kDwNodeOutputs] = {&nodes.depth,        &nodes.head,
+                                                        &nodes.volume,       &nodes.lateral_inflow,
+                                                        &nodes.total_inflow, &nodes.overflow};
+    for (auto* field : node_fields) {
+        field->assign(v, v + nn);
+        v += nn;
+    }
+    std::vector<double>* link_fields[kDwLinkOutputs] = {&links.flow, &links.depth, &links.velocity,
+                                                        &links.volume, &links.capacity};
+    for (auto* field : link_fields) {
+        field->assign(v, v + nc);
+        v += nc;
+    }
+}
+
+bool DWSolver::deviceStatistics(SimulationContext& ctx, double dt, double date, bool update) {
+    if (!device_.marcher || !device_.reduced)
+        return false;
+    DwDeviceStats request;
+    request.dt = dt;
+    request.date = date;
+    request.update = update;
+    request.host = deviceArrays(ctx);
+    const DwDeviceResult r = device_.marcher->statistics(request);
+    if (!r.ok)
+        throw std::runtime_error(std::string("dynamic wave device statistics failed: ") +
+                                 (r.error ? r.error : "unknown error"));
+    return true;
 }
 
 } // namespace dynwave

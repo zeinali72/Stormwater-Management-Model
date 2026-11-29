@@ -647,8 +647,12 @@ int Router::stepImpl(SimulationContext& ctx, double dt, double evap_rate,
     //    Router users (unit tests) must call ctx.nodes/links.save_state()
     //    themselves before step().
 
+    // On the reduced dynamic wave device path the device runs steps 2, 3 and 6 itself.
+    const bool on_device = model_ == RouteModel::DYNWAVE && dw_solver_.reducedPath();
+
     // 2. Init node flows from laterals and losses (includes storage evap)
-    initNodeFlows(ctx, dt, evap_rate);
+    if (!on_device)
+        initNodeFlows(ctx, dt, evap_rate);
 
     // 2b. Compute conduit evaporation and seepage loss rates.
     // For DYNWAVE this is done PER Picard iteration inside DWSolver::execute
@@ -666,7 +670,8 @@ int Router::stepImpl(SimulationContext& ctx, double dt, double evap_rate,
     // = this step's start), and re-evaluates at the end of THIS step only
     // from iteration 1 on (dynwave.c:600, inside the iteration loop —
     // DynamicWave.cpp's Step 4b). KW/SF set it once at init (flowrout.c:390).
-    outfall::setAllOutfallDepths(ctx, 0.0);
+    if (!on_device)
+        outfall::setAllOutfallDepths(ctx, 0.0);
 
     // 4. Dispatch to solver
     int iters = 0;
@@ -715,7 +720,7 @@ int Router::stepImpl(SimulationContext& ctx, double dt, double evap_rate,
     // The other routers still need it: they set depth as the primary variable
     // and derive head from it, and DYNWAVE's own head writes happen per
     // Picard pass rather than once at the end.
-    if (ctx.options.routing_model != RoutingModel::FV)
+    if (ctx.options.routing_model != RoutingModel::FV && !on_device)
         updateLinkStates(ctx);
 
     if (mesh_richards)

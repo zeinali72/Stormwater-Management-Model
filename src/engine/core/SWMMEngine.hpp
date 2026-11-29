@@ -684,20 +684,29 @@ public:
      * @brief Borrow this engine's simulation context.
      *
      * Caller serializes access. A mutable reference bypasses C API validation; caller must preserve
-     * model/solver invariants and avoid mutation during stepping or output access.
+     * model/solver invariants and avoid mutation during stepping or output access. Between steps,
+     * a dynamic wave state kept on the device is first brought back to the host.
      * @return Reference to owned simulation context storage, valid only while the engine owns it; no
      *     lifecycle/readiness check.
      */
-    SimulationContext& context() noexcept { return ctx_; }
+    SimulationContext& context() noexcept {
+        syncDeviceState();
+        return ctx_;
+    }
     /**
      * @brief Borrow this engine's simulation context.
      *
      * Caller serializes access. A mutable reference bypasses C API validation; caller must preserve
-     * model/solver invariants and avoid mutation during stepping or output access.
+     * model/solver invariants and avoid mutation during stepping or output access. Between steps,
+     * a dynamic wave state kept on the device is first brought back to the host.
      * @return Reference to owned simulation context storage, valid only while the engine owns it; no
      *     lifecycle/readiness check.
      */
-    const SimulationContext& context() const noexcept { return ctx_; }
+    const SimulationContext& context() const noexcept {
+        // The host copy is a cache of the device state; refreshing it changes no model state.
+        const_cast<SWMMEngine*>(this)->syncDeviceState();
+        return ctx_;
+    }
 
     /**
      * @brief Borrow this engine's LID solver.
@@ -1788,8 +1797,9 @@ private:
      * @brief Update node and link statistics after routing.
      *
      * @param dt_routing  Routing timestep (seconds).
+     * @throws std::runtime_error When the dynamic wave device fails to update its statistics.
      */
-    void updateStatistics(double dt_routing) noexcept;
+    void updateStatistics(double dt_routing);
 
     /**
      * @brief Integrate per-node routed inflow/outflow over a half step.
@@ -1963,6 +1973,26 @@ private:
      *     transitioning ERROR_STATE.
      */
     [[nodiscard]] int checkRoutingDiverged() noexcept;
+
+    /**
+     * @brief Name the engine-level reader that needs the dynamic wave routing state on the host
+     *        every step.
+     *
+     * Step callbacks, control rules, the engine checkpoint, LINK_STEPS statistics, split and
+     * component coupling, an exchange target and the 2D runtime owners each read or write the
+     * routing state between the dynamic wave solve and the end of the step.
+     * @return A short reader name, or nullptr when no engine-level reader needs it.
+     */
+    [[nodiscard]] const char* deviceStateReader() const noexcept;
+
+    /**
+     * @brief Bring a dynamic wave state kept on the device back to the host before a caller reads or
+     *        writes the context between steps.
+     *
+     * Inert while a step runs and when the run is not on the reduced device path. A download
+     * failure moves the engine to ERROR_STATE.
+     */
+    void syncDeviceState() noexcept;
 
     /**
      * @brief Write accumulated diagnostics when open fails before report-plugin preparation.

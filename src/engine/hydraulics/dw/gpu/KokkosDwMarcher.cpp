@@ -23,14 +23,21 @@
  *          it is called with, so the result does not depend on the thread count; the one
  *          reduction, the count of unconverged nodes, is an integer.
  *
- *          Every array lives in one device block, laid out by group: the public state first, then
- *          the solver-only groups pull() returns, then the per-step inputs, then the static data.
- *          A pinned host mirror of the block holds what the device holds. The first call after
- *          bind() (DwDeviceStep::upload_all) packs every array into the mirror and uploads it in
- *          one copy. Every later call compares the host's arrays bit for bit with the mirror and
- *          uploads, in one copy of a pinned staging buffer, the lateral inflows and the changed
- *          elements; a kernel scatters them into the block. execute() then downloads the public
- *          state in one copy.
+ *          Every array lives in one device block, laid out by group: the public state first (the
+ *          arrays the host's system sums read, then the rest), the old values, the statistics,
+ *          then the solver-only groups pull() returns, then the per-step inputs, then the static
+ *          data. A pinned host mirror of the block holds what the device holds. The first call
+ *          after bind() (DwDeviceStep::upload_all) packs every array into the mirror and uploads
+ *          it in one copy. Every later call compares the host's arrays bit for bit with the
+ *          mirror and uploads, in one copy of a pinned staging buffer, the lateral inflows and the
+ *          changed elements; a kernel scatters them into the block. execute() then downloads the
+ *          public state in one copy.
+ *
+ *          On the reduced path (DwDeviceStep::reduced) the host's copy of the public state is older
+ *          than the device's between sync() calls, so it is compared only when the host says it
+ *          may have written it (DwDeviceStep::compare). The device rolls the state at the step
+ *          start, sets the outfall rows and the heads, and execute() downloads only the arrays the
+ *          system sums read; statistics() keeps the per-element statistics on the device.
  *
  * @see ../DwKernels.hpp, ../DwDeviceMarcher.hpp
  * @ingroup engine_hydraulics
@@ -88,13 +95,17 @@ constexpr const char* kLabel = "omp";
 
 /// Which part of the block an array is in, in block order.
 enum class Group : std::uint8_t {
-    Public,    ///< public state the host reads: downloaded after every execute()
+    Sums,      ///< public state the system sums read: downloaded after every execute()
+    Public,    ///< the rest of the public state: downloaded after an execute() off the reduced path
+    Old,       ///< the state at the step start: downloaded by sync()
+    Stats,     ///< per-element statistics: uploaded with upload_all, downloaded by sync()
     Converged, ///< kDwPullConverged
     LinkStep,  ///< kDwPullLinkStep
     Rest,      ///< kDwPullRest
     Input,     ///< per-step inputs: uploaded, never downloaded
     Static,    ///< uploaded with upload_all only
 };
+constexpr int kGroups = 9;
 
 /// How a call after the first brings an array up to date with the host.
 enum class Sync : std::uint8_t {
@@ -104,6 +115,7 @@ enum class Sync : std::uint8_t {
     Dense,     ///< uploaded whole at every execute()
     Derived,   ///< the device copies Field::ref's value into it first; then as Compare
     NetInflow, ///< the device forms inflow - outflow into it first; then as Compare
+    Rolled,    ///< formed by the device on the reduced path only; the loop never reads it
 };
 
 /// One array of the block.
@@ -114,8 +126,8 @@ struct Field {
     std::size_t count = 0;  ///< elements
     std::size_t offset = 0; ///< byte offset in the block
     int ref = -1;           ///< Sync::Derived: index of the field copied
-    const void* (*host)(const step::Arrays&) = nullptr;
-    void (*point)(step::Arrays&, unsigned char*) = nullptr;
+    const void* (*host)(const step::Arrays&, const step::Stats&) = nullptr;
+    void (*point)(step::Arrays&, step::Stats&, unsigned char*) = nullptr;
 };
 
 template <auto Member> Field field(Group group, Sync sync, std::size_t count) {
@@ -127,8 +139,10 @@ template <auto Member> Field field(Group group, Sync sync, std::size_t count) {
     f.sync = sync;
     f.elem = sizeof(T);
     f.count = count;
-    f.host = [](const step::Arrays& a) -> const void* { return a.*Member; };
-    f.point = [](step::Arrays& a, unsigned char* p) { a.*Member = reinterpret_cast<T*>(p); };
+    f.host = [](const step::Arrays& a, const step::Stats&) -> const void* { return a.*Member; };
+    f.point = [](step::Arrays& a, step::Stats&, unsigned char* p) {
+        a.*Member = reinterpret_cast<T*>(p);
+    };
     return f;
 }
 
@@ -139,8 +153,28 @@ template <auto Member> Field table(std::size_t count) {
     Field f;
     f.elem = sizeof(T);
     f.count = count;
-    f.host = [](const step::Arrays& a) -> const void* { return a.tables.*Member; };
-    f.point = [](step::Arrays& a, unsigned char* p) { a.tables.*Member = reinterpret_cast<T*>(p); };
+    f.host = [](const step::Arrays& a, const step::Stats&) -> const void* {
+        return a.tables.*Member;
+    };
+    f.point = [](step::Arrays& a, step::Stats&, unsigned char* p) {
+        a.tables.*Member = reinterpret_cast<T*>(p);
+    };
+    return f;
+}
+
+template <auto Member> Field stat(std::size_t count) {
+    using Ptr =
+        std::remove_cv_t<std::remove_reference_t<decltype(std::declval<step::Stats&>().*Member)>>;
+    using T = std::remove_pointer_t<Ptr>;
+    Field f;
+    f.group = Group::Stats;
+    f.sync = Sync::Compare;
+    f.elem = sizeof(T);
+    f.count = count;
+    f.host = [](const step::Arrays&, const step::Stats& s) -> const void* { return s.*Member; };
+    f.point = [](step::Arrays&, step::Stats& s, unsigned char* p) {
+        s.*Member = reinterpret_cast<T*>(p);
+    };
     return f;
 }
 
@@ -192,6 +226,9 @@ public:
     DwDeviceResult execute(const DwDeviceStep& step) override;
     DwCourantResult courantStep(const DwCourantStep& in) override;
     DwDeviceResult pull(const DwDevicePull& request) override;
+    DwDeviceResult statistics(const DwDeviceStats& request) override;
+    DwDeviceResult sync(const DwDeviceSync& request) override;
+    DwDeviceResult output(const DwDeviceOutput& request) override;
     const char* label() const noexcept override { return kLabel; }
 
     // Public only for the reason above; not part of the interface.
@@ -203,35 +240,47 @@ public:
     void outfallDepths();
     void bypass();
     void startStep(bool derive, std::size_t deltas);
+    void startReduced(bool staged, bool old_lat, std::size_t deltas, double dt);
+    int endReduced();
+    void updateStatistics(double dt, double date);
+    void results(const DwDeviceOutput& request);
     void scatter(std::size_t first, std::size_t count);
 
 private:
     int add(Field f);
-    void uploadAll(const step::Arrays& h);
-    std::size_t stage(const step::Arrays& h, bool inputs);
+    void uploadAll(const step::Arrays& h, const step::Stats& stats);
+    std::size_t stage(const step::Arrays& h, const step::Stats& stats, bool inputs, bool state,
+                      bool reduced);
     void stageField(const Field& f, const void* host, const unsigned char* ref, bool net);
-    void download(std::size_t begin, std::size_t end);
+    void upload(std::size_t bytes);
+    void download(Group first, Group last);
+    void toHost(Group first, Group last, const step::Arrays& h, const step::Stats& stats) const;
     void report() const;
 
     std::vector<Field> fields_;
-    std::size_t public_end_ = 0;    ///< end of the Public group
-    std::size_t converged_end_ = 0; ///< end of the Converged group
+    std::size_t begin_[kGroups] = {}; ///< first byte of each group
+    std::size_t end_[kGroups] = {};   ///< end of each group
     int inflow_ = -1, outflow_ = -1;
 
     Bytes block_;               ///< every device array
     Pinned mirror_;             ///< what the device holds, on the host
     step::Arrays d_{};          ///< every pointer is into block_
+    step::Stats ds_{};          ///< every pointer is into block_
     Ints outfall_nodes_;        ///< nodes whose depth a conduit sets, ascending
     int n_outfall_nodes_ = 0;   ///< entries of outfall_nodes_
     std::vector<int> outfalls_; ///< every OUTFALL node, ascending (Sync::Outfalls)
 
-    Pinned stage_;    ///< [node lateral inflows][Delta...], on the host
+    Pinned stage_;    ///< [node lateral inflows][old lateral inflows][Delta...], on the host
     Bytes stage_dev_; ///< the same, on the device
     std::vector<Delta> deltas_;
+    Kokkos::View<float*, MemSpace> results_; ///< output()'s floats, on the device
 
     long steps_ = 0;
+    long reduced_steps_ = 0; ///< execute() calls on the reduced path
     long iterations_ = 0;
     long uploaded_ = 0; ///< changed elements uploaded, all calls
+    long syncs_ = 0;    ///< sync() calls
+    long outputs_ = 0;  ///< output() calls
     std::string error_;
 };
 
@@ -253,27 +302,79 @@ void KokkosDwMarcher::bind(const DwDeviceNetwork& network) {
     d_.n_csr = h.n_csr;
     d_.surcharge_method = h.surcharge_method;
 
-    constexpr Group P = Group::Public, C = Group::Converged, L = Group::LinkStep, R = Group::Rest,
-                    I = Group::Input, S = Group::Static;
+    constexpr Group U = Group::Sums, P = Group::Public, O = Group::Old, C = Group::Converged,
+                    L = Group::LinkStep, R = Group::Rest, I = Group::Input, S = Group::Static;
     constexpr Sync none = Sync::None, cmp = Sync::Compare;
 
-    // Public state. A junction's overflow and every node's inflow and outflow are written by the
-    // loop before it reads them (step::junctionDepth, step::initNodeState).
-    const int depth = add(field<&A::node_depth>(P, cmp, nn));
+    // Public state, the arrays the host's system sums read first. A junction's overflow and every
+    // node's inflow and outflow are written by the loop before it reads them
+    // (step::junctionDepth, step::initNodeState).
+    const int depth = add(field<&A::node_depth>(U, cmp, nn));
+    const int volume = add(field<&A::node_volume>(U, cmp, nn));
+    add(field<&A::node_held_volume>(U, cmp, nn));
+    inflow_ = add(field<&A::node_inflow>(U, none, nn));
+    outflow_ = add(field<&A::node_outflow>(U, none, nn));
+    add(field<&A::node_overflow>(U, Sync::Outfalls, nn));
+    add(field<&A::link_volume>(U, cmp, nc));
     add(field<&A::node_head>(P, cmp, nn));
-    const int volume = add(field<&A::node_volume>(P, cmp, nn));
-    add(field<&A::node_overflow>(P, Sync::Outfalls, nn));
-    add(field<&A::node_held_volume>(P, cmp, nn));
-    inflow_ = add(field<&A::node_inflow>(P, none, nn));
-    outflow_ = add(field<&A::node_outflow>(P, none, nn));
     const int flow = add(field<&A::link_flow>(P, cmp, nc));
     add(field<&A::link_dqdh>(P, cmp, nc));
     add(field<&A::link_depth>(P, cmp, nc));
-    add(field<&A::link_volume>(P, cmp, nc));
     add(field<&A::flow_class>(P, cmp, nc));
     add(field<&A::full_state>(P, cmp, nc));
     add(field<&A::inlet_control>(P, cmp, nc));
     add(field<&A::normal_flow_limited>(P, cmp, nc));
+
+    // The state at the step start (NodeData and LinkData save_hyd_state), which the device forms
+    // from its own state (startStep, startReduced); off the reduced path the host's copy is
+    // compared with that. The loop reads only the first four.
+    const auto derived = [&](Field f, int ref) {
+        f.ref = ref;
+        add(f);
+    };
+    derived(field<&A::node_old_depth>(O, Sync::Derived, nn), depth);
+    derived(field<&A::node_old_volume>(O, Sync::Derived, nn), volume);
+    add(field<&A::node_old_net_inflow>(O, Sync::NetInflow, nn));
+    derived(field<&A::conduit_old_flow>(O, Sync::Derived, nc), flow);
+    add(field<&A::node_old_held_volume>(O, Sync::Rolled, nn));
+    add(field<&A::node_old_inflow>(O, Sync::Rolled, nn));
+    add(field<&A::link_old_depth>(O, Sync::Rolled, nc));
+    add(field<&A::link_old_volume>(O, Sync::Rolled, nc));
+
+    // Per-element statistics (SWMMEngine::updateStatistics), kept on the reduced path.
+    using T8 = step::Stats;
+    add(stat<&T8::node_sum_depth>(nn));
+    add(stat<&T8::node_max_depth>(nn));
+    add(stat<&T8::node_max_depth_date>(nn));
+    add(stat<&T8::node_max_overflow>(nn));
+    add(stat<&T8::node_max_overflow_date>(nn));
+    add(stat<&T8::node_time_flooded>(nn));
+    add(stat<&T8::node_vol_flooded>(nn));
+    add(stat<&T8::node_time_surcharged>(nn));
+    add(stat<&T8::node_max_lat_inflow>(nn));
+    add(stat<&T8::node_max_total_inflow>(nn));
+    add(stat<&T8::node_max_inflow_date>(nn));
+    add(stat<&T8::node_lat_inflow_vol>(nn));
+    add(stat<&T8::node_outfall_avg_flow>(nn));
+    add(stat<&T8::node_outfall_max_flow>(nn));
+    add(stat<&T8::node_outfall_periods>(nn));
+    add(stat<&T8::node_max_rpt_depth>(nn));
+    add(stat<&T8::link_max_flow>(nc));
+    add(stat<&T8::link_max_flow_date>(nc));
+    add(stat<&T8::link_vol_flow>(nc));
+    add(stat<&T8::link_max_veloc>(nc));
+    add(stat<&T8::link_max_filling>(nc));
+    add(stat<&T8::link_vol_dt>(nc));
+    add(stat<&T8::link_flow_class>(nc * static_cast<std::size_t>(step::kFlowClasses)));
+    add(stat<&T8::link_time_full_both>(nc));
+    add(stat<&T8::link_time_surcharged>(nc));
+    add(stat<&T8::link_time_full_upstream>(nc));
+    add(stat<&T8::link_time_full_dnstream>(nc));
+    add(stat<&T8::link_time_capacity_limited>(nc));
+    add(stat<&T8::link_norm_ltd>(nc));
+    add(stat<&T8::link_inlet_ctrl>(nc));
+    add(stat<&T8::link_flow_turn_sign>(nc));
+    add(stat<&T8::link_flow_turns>(nc));
 
     // Solver-only state: the device's copy is the latest.
     add(field<&A::node_converged>(C, none, nn));
@@ -311,21 +412,13 @@ void KokkosDwMarcher::bind(const DwDeviceNetwork& network) {
     add(field<&A::category>(R, none, nc));
     add(field<&A::area_old>(R, none, nc));
 
-    // Per-step inputs. The old values are the state at the step start (NodeData and LinkData
-    // save_hyd_state), which the device forms from its own state (startStep).
-    Field f = field<&A::node_old_depth>(I, Sync::Derived, nn);
-    f.ref = depth;
-    add(f);
-    f = field<&A::node_old_volume>(I, Sync::Derived, nn);
-    f.ref = volume;
-    add(f);
-    add(field<&A::node_old_net_inflow>(I, Sync::NetInflow, nn));
+    // Per-step inputs. The old lateral inflows (NodeData::save_lat_qual_state) are read only on
+    // the reduced path (statistics, report output): there the device keeps the previous step's
+    // inflows, or the host's go up with the lateral inflows after a sync (startReduced).
     add(field<&A::node_lat_flow>(I, Sync::Dense, nn));
+    add(field<&A::node_old_lat_flow>(I, none, nn));
     add(field<&A::node_losses>(I, cmp, nn));
     add(field<&A::conduit_setting>(I, cmp, nc));
-    f = field<&A::conduit_old_flow>(I, Sync::Derived, nc);
-    f.ref = flow;
-    add(f);
     // swmm_node_set_head_boundary makes an outfall FIXED at a new stage during the run.
     add(field<&A::node_outfall_type>(I, Sync::Outfalls, nn));
     add(field<&A::node_outfall_stage>(I, Sync::Outfalls, nn));
@@ -337,6 +430,7 @@ void KokkosDwMarcher::bind(const DwDeviceNetwork& network) {
     add(field<&A::node_sur_depth>(S, none, nn));
     add(field<&A::node_rpt_full_volume>(S, none, nn));
     add(field<&A::node_degree>(S, none, nn));
+    add(field<&A::node_full_volume>(S, none, nn));
     add(field<&A::node_invert>(S, none, nn));
     add(field<&A::node_is_outfall>(S, none, nn));
     add(field<&A::node_outfall_flap>(S, none, nn));
@@ -373,6 +467,9 @@ void KokkosDwMarcher::bind(const DwDeviceNetwork& network) {
     add(field<&A::conduit_q_limit>(S, none, nc));
     add(field<&A::conduit_has_flap_gate>(S, none, nc));
     add(field<&A::conduit_direction>(S, none, nc));
+    add(field<&A::conduit_q_full>(S, none, nc));
+    add(field<&A::conduit_cd_length>(S, none, nc));
+    add(field<&A::conduit_slope>(S, none, nc));
 
     // The shared geometry tables.
     const step::Tables& t = h.tables;
@@ -391,29 +488,35 @@ void KokkosDwMarcher::bind(const DwDeviceNetwork& network) {
 
     // Lay the fields out in order; the groups are declared in block order.
     std::size_t at = 0;
+    int last = -1;
     for (Field& g : fields_) {
         if (g.sync != Sync::None && g.sync != Sync::Dense && g.elem != 1 && g.elem != 4 &&
             g.elem != 8)
             throw std::logic_error("dynamic wave device: a compared array is not 1, 4 or 8 bytes");
+        const int k = static_cast<int>(g.group);
+        if (k < last)
+            throw std::logic_error("dynamic wave device: the fields are not in group order");
+        for (; last < k; ++last)
+            begin_[last + 1] = end_[last + 1] = at;
         g.offset = at;
         at = aligned(at + g.elem * g.count);
-        if (g.group == Group::Public)
-            public_end_ = at;
-        if (g.group == Group::Converged)
-            converged_end_ = at;
+        end_[k] = at;
     }
+    for (; last + 1 < kGroups; ++last)
+        begin_[last + 1] = end_[last + 1] = at;
     block_ = Bytes(Kokkos::view_alloc(std::string("dw_block"), Kokkos::WithoutInitializing),
                    at > 0 ? at : 1);
     mirror_ = Pinned(Kokkos::view_alloc(std::string("dw_mirror"), Kokkos::WithoutInitializing),
                      at > 0 ? at : 1);
+    ds_ = step::Stats{};
     for (const Field& g : fields_)
-        g.point(d_, block_.data() + g.offset);
+        g.point(d_, ds_, block_.data() + g.offset);
 }
 
-void KokkosDwMarcher::uploadAll(const step::Arrays& h) {
+void KokkosDwMarcher::uploadAll(const step::Arrays& h, const step::Stats& stats) {
     unsigned char* m = mirror_.data();
     for (const Field& f : fields_) {
-        const void* src = f.host(h);
+        const void* src = f.host(h, stats);
         const std::size_t bytes = f.elem * f.count;
         if (bytes == 0)
             continue;
@@ -487,25 +590,33 @@ void KokkosDwMarcher::stageField(const Field& f, const void* host, const unsigne
     }
 }
 
-std::size_t KokkosDwMarcher::stage(const step::Arrays& h, bool inputs) {
+std::size_t KokkosDwMarcher::stage(const step::Arrays& h, const step::Stats& stats, bool inputs,
+                                   bool state, bool reduced) {
     deltas_.clear();
     const unsigned char* m = mirror_.data();
-    // The old values first: they compare with the device's state before this call changes it.
-    if (inputs)
+    // Off the reduced path the old values first: they compare with the values the device derives
+    // from its state before this call changes it. On it the device rolls them after the scatter.
+    if (inputs && !reduced)
         for (const Field& f : fields_) {
             if (f.sync == Sync::Derived)
-                stageField(f, f.host(h), m + fields_[f.ref].offset, false);
+                stageField(f, f.host(h, stats), m + fields_[f.ref].offset, false);
             else if (f.sync == Sync::NetInflow)
-                stageField(f, f.host(h), nullptr, true);
+                stageField(f, f.host(h, stats), nullptr, true);
         }
     for (const Field& f : fields_) {
-        if (!inputs && f.group == Group::Input)
-            continue;
-        if (f.sync == Sync::Compare || f.sync == Sync::Outfalls)
-            stageField(f, f.host(h), m + f.offset, false);
+        // The inputs are the host's own, current there on either path. The state is compared off
+        // the reduced path, and on it after a sync the host may have written to; the statistics
+        // only on the reduced path, the one that keeps them on the device.
+        const bool wanted = f.group == Group::Input   ? inputs
+                            : f.group == Group::Stats ? state && reduced
+                                                      : state;
+        if (wanted && (f.sync == Sync::Compare || f.sync == Sync::Outfalls))
+            stageField(f, f.host(h, stats), m + f.offset, false);
     }
 
-    const std::size_t lat = inputs ? static_cast<std::size_t>(d_.n_nodes) * sizeof(double) : 0;
+    // The lateral inflows, and on the reduced path after a sync the old ones too (startReduced).
+    const std::size_t n = static_cast<std::size_t>(d_.n_nodes) * sizeof(double);
+    const std::size_t lat = inputs ? (reduced && state ? 2 * n : n) : 0;
     const std::size_t bytes = lat + deltas_.size() * sizeof(Delta);
     if (bytes == 0)
         return 0;
@@ -517,12 +628,27 @@ std::size_t KokkosDwMarcher::stage(const step::Arrays& h, bool inputs) {
             Kokkos::view_alloc(std::string("dw_stage_dev"), Kokkos::WithoutInitializing), cap);
     }
     if (lat > 0)
-        std::memcpy(stage_.data(), h.node_lat_flow, lat);
+        std::memcpy(stage_.data(), h.node_lat_flow, n);
+    if (lat > n)
+        std::memcpy(stage_.data() + n, h.node_old_lat_flow, n);
     if (!deltas_.empty())
         std::memcpy(stage_.data() + lat, deltas_.data(), deltas_.size() * sizeof(Delta));
     Kokkos::deep_copy(DevBytes(stage_dev_.data(), bytes), PinnedBytes(stage_.data(), bytes));
     uploaded_ += static_cast<long>(deltas_.size());
     return deltas_.size();
+}
+
+void KokkosDwMarcher::upload(std::size_t bytes) {
+    if (stage_.extent(0) < bytes) {
+        const std::size_t cap = bytes + bytes / 2;
+        stage_ =
+            Pinned(Kokkos::view_alloc(std::string("dw_stage"), Kokkos::WithoutInitializing), cap);
+        stage_dev_ = Bytes(
+            Kokkos::view_alloc(std::string("dw_stage_dev"), Kokkos::WithoutInitializing), cap);
+    }
+    std::memcpy(stage_.data(), deltas_.data(), bytes);
+    Kokkos::deep_copy(DevBytes(stage_dev_.data(), bytes), PinnedBytes(stage_.data(), bytes));
+    uploaded_ += static_cast<long>(deltas_.size());
 }
 
 void KokkosDwMarcher::startStep(bool derive, std::size_t deltas) {
@@ -556,6 +682,112 @@ void KokkosDwMarcher::startStep(bool derive, std::size_t deltas) {
         scatter(derive ? static_cast<std::size_t>(D.n_nodes) * sizeof(double) : 0, deltas);
 }
 
+void KokkosDwMarcher::startReduced(bool staged, bool old_lat, std::size_t deltas, double dt) {
+    const step::Arrays D = d_;
+    const std::size_t n = static_cast<std::size_t>(D.n_nodes) * sizeof(double);
+    // The host's changes come first: on the CPU path they are made before the step's roll.
+    if (deltas > 0)
+        scatter(staged ? (old_lat ? 2 * n : n) : 0, deltas);
+    // NodeData::save_hyd_state and save_lat_qual_state, then Router::initNodeFlows' overflow at
+    // the outfalls; LinkData::save_hyd_state; DWSolver::execute's area_old and bypass flags.
+    const auto* lat = reinterpret_cast<const double*>(stage_dev_.data());
+    double* old_depth = const_cast<double*>(D.node_old_depth);
+    double* old_volume = const_cast<double*>(D.node_old_volume);
+    double* old_net = const_cast<double*>(D.node_old_net_inflow);
+    double* old_held = const_cast<double*>(D.node_old_held_volume);
+    double* old_inflow = const_cast<double*>(D.node_old_inflow);
+    double* old_lat_flow = const_cast<double*>(D.node_old_lat_flow);
+    double* lat_flow = const_cast<double*>(D.node_lat_flow);
+    const int nn = D.n_nodes;
+    Kokkos::parallel_for(
+        "dw_start_nodes", Range(0, nn), KOKKOS_LAMBDA(const int i) {
+            old_depth[i] = D.node_depth[i];
+            old_volume[i] = D.node_volume[i];
+            old_held[i] = D.node_held_volume[i];
+            old_inflow[i] = D.node_inflow[i];
+            old_net[i] = D.node_inflow[i] - D.node_outflow[i];
+            if (staged) {
+                old_lat_flow[i] = old_lat ? lat[nn + i] : lat_flow[i];
+                lat_flow[i] = lat[i];
+            }
+            if (D.node_is_outfall[i])
+                step::startOverflow(D, i, dt);
+        });
+    double* area_old = const_cast<double*>(D.area_old);
+    double* old_flow = const_cast<double*>(D.conduit_old_flow);
+    double* old_ldepth = const_cast<double*>(D.link_old_depth);
+    double* old_lvolume = const_cast<double*>(D.link_old_volume);
+    Kokkos::parallel_for(
+        "dw_start_conduits", Range(0, D.n_conduits), KOKKOS_LAMBDA(const int c) {
+            area_old[c] = D.area_mid[c];
+            D.conduit_bypassed[c] = 0;
+            old_flow[c] = D.link_flow[c];
+            old_ldepth[c] = D.link_depth[c];
+            old_lvolume[c] = D.link_volume[c];
+        });
+    // outfall::setAllOutfallDepths(ctx, 0), which Router::stepImpl runs before the solver.
+    outfallDepths();
+}
+
+int KokkosDwMarcher::endReduced() {
+    const step::Arrays D = d_;
+    const int nn = D.n_nodes;
+    // Router::updateLinkStates' heads, then SWMMEngine::checkRoutingDiverged's bound on the node
+    // heads and link flows: a count, so the order does not change it.
+    int diverged = 0;
+    Kokkos::parallel_reduce(
+        "dw_end_step", Range(0, nn + D.n_conduits),
+        KOKKOS_LAMBDA(const int k, int& sum) {
+            if (k < nn) {
+                step::nodeHead(D, k);
+                sum += step::beyondBound(D.node_head[k]) ? 1 : 0;
+            } else {
+                sum += step::beyondBound(D.link_flow[k - nn]) ? 1 : 0;
+            }
+        },
+        diverged);
+    return diverged;
+}
+
+void KokkosDwMarcher::updateStatistics(double dt, double date) {
+    const step::Arrays D = d_;
+    const step::Stats S = ds_;
+    Kokkos::parallel_for(
+        "dw_node_statistics", Range(0, D.n_nodes),
+        KOKKOS_LAMBDA(const int i) { step::nodeStatistics(D, S, i, dt, date); });
+    Kokkos::parallel_for(
+        "dw_conduit_statistics", Range(0, D.n_conduits),
+        KOKKOS_LAMBDA(const int c) { step::conduitStatistics(D, S, c, dt, date); });
+}
+
+void KokkosDwMarcher::results(const DwDeviceOutput& request) {
+    const step::Arrays D = d_;
+    const step::Stats S = ds_;
+    const auto nn = static_cast<std::size_t>(D.n_nodes);
+    const auto nc = static_cast<std::size_t>(D.n_conduits);
+    const std::size_t count = kDwNodeOutputs * nn + kDwLinkOutputs * nc;
+    if (request.values != nullptr && results_.extent(0) < count)
+        results_ = Kokkos::View<float*, MemSpace>(
+            Kokkos::view_alloc(std::string("dw_results"), Kokkos::WithoutInitializing), count);
+    float* const node = request.values != nullptr ? results_.data() : nullptr;
+    const double f = request.weight;
+    const double length = request.length, flow = request.flow, volume = request.volume;
+    const bool signed_heads = request.signed_heads;
+    Kokkos::parallel_for(
+        "dw_node_output", Range(0, D.n_nodes), KOKKOS_LAMBDA(const int i) {
+            step::nodeOutput(D, S, i, f, length, flow, volume, signed_heads, node);
+        });
+    if (node == nullptr)
+        return;
+    float* const link = node + kDwNodeOutputs * nn;
+    Kokkos::parallel_for(
+        "dw_conduit_output", Range(0, D.n_conduits),
+        KOKKOS_LAMBDA(const int c) { step::conduitOutput(D, c, f, length, flow, volume, link); });
+    Kokkos::deep_copy(
+        Kokkos::View<float*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(request.values, count),
+        Kokkos::View<const float*, MemSpace, Kokkos::MemoryUnmanaged>(results_.data(), count));
+}
+
 void KokkosDwMarcher::scatter(std::size_t first, std::size_t count) {
     unsigned char* const block = block_.data();
     const auto* list = reinterpret_cast<const Delta*>(stage_dev_.data() + first);
@@ -572,10 +804,25 @@ void KokkosDwMarcher::scatter(std::size_t first, std::size_t count) {
         });
 }
 
-void KokkosDwMarcher::download(std::size_t begin, std::size_t end) {
+void KokkosDwMarcher::download(Group first, Group last) {
+    const std::size_t begin = begin_[static_cast<int>(first)];
+    const std::size_t end = end_[static_cast<int>(last)];
     if (end > begin)
         Kokkos::deep_copy(PinnedBytes(mirror_.data() + begin, end - begin),
                           DevBytes(block_.data() + begin, end - begin));
+}
+
+void KokkosDwMarcher::toHost(Group first, Group last, const step::Arrays& h,
+                             const step::Stats& stats) const {
+    const unsigned char* m = mirror_.data();
+    for (const Field& f : fields_) {
+        if (f.count == 0 || f.group < first || f.group > last)
+            continue;
+        void* dst = const_cast<void*>(f.host(h, stats));
+        if (dst == nullptr)
+            throw std::runtime_error("dynamic wave device: a host array is missing");
+        std::memcpy(dst, m + f.offset, f.elem * f.count);
+    }
 }
 
 void KokkosDwMarcher::linkGeometry() {
@@ -636,11 +883,18 @@ DwDeviceResult KokkosDwMarcher::execute(const DwDeviceStep& step) {
     DwDeviceResult r;
     try {
         const step::Arrays& h = step.host;
-        if (step.upload_all) {
-            uploadAll(h);
+        if (step.reduced) {
+            std::size_t deltas = 0;
+            if (step.upload_all)
+                uploadAll(h, step.stats);
+            else
+                deltas = stage(h, step.stats, true, step.compare, true);
+            startReduced(!step.upload_all, step.compare, deltas, step.dt);
+        } else if (step.upload_all) {
+            uploadAll(h, step.stats);
             startStep(false, 0);
         } else {
-            startStep(true, stage(h, true));
+            startStep(true, stage(h, step.stats, true, true, false));
         }
         d_.omega = h.omega;
         d_.normal_flow_ltd = h.normal_flow_ltd;
@@ -669,20 +923,23 @@ DwDeviceResult KokkosDwMarcher::execute(const DwDeviceStep& step) {
             }
         }
 
-        // The public state, and the convergence flags the host counts when the step did not
-        // converge, in one copy.
-        download(0, converged ? public_end_ : converged_end_);
-        const unsigned char* m = mirror_.data();
-        for (const Field& f : fields_) {
-            if (f.count == 0 ||
-                (f.group != Group::Public && (converged || f.group != Group::Converged)))
-                continue;
-            std::memcpy(const_cast<void*>(f.host(h)), m + f.offset, f.elem * f.count);
+        // The public state (on the reduced path the part the system sums read), and the
+        // convergence flags the host counts when the step did not converge.
+        const step::Stats none{};
+        const Group last = step.reduced ? Group::Sums : Group::Public;
+        if (step.reduced)
+            r.diverged = endReduced();
+        download(Group::Sums, last);
+        toHost(Group::Sums, last, h, none);
+        if (!converged) {
+            download(Group::Converged, Group::Converged);
+            toHost(Group::Converged, Group::Converged, h, none);
         }
         r.pulled = converged ? 0u : kDwPullConverged;
         r.iterations = iterations;
         r.converged = converged;
         ++steps_;
+        reduced_steps_ += step.reduced ? 1 : 0;
         iterations_ += iterations;
     } catch (const std::exception& e) {
         error_ = e.what();
@@ -690,6 +947,70 @@ DwDeviceResult KokkosDwMarcher::execute(const DwDeviceStep& step) {
         r.error = error_.c_str();
     } catch (...) {
         error_ = "unknown failure in the device Picard loop";
+        r.ok = false;
+        r.error = error_.c_str();
+    }
+    return r;
+}
+
+DwDeviceResult KokkosDwMarcher::statistics(const DwDeviceStats& request) {
+    DwDeviceResult r;
+    try {
+        // The host's routing mass balance may have rewritten an outfall's inflow
+        // (removeSystemOutflows): those rows go up first, as the CPU statistics read them.
+        deltas_.clear();
+        const step::Stats none{};
+        const Field& f = fields_[inflow_];
+        Field rows = f;
+        rows.sync = Sync::Outfalls;
+        stageField(rows, f.host(request.host, none), mirror_.data() + f.offset, false);
+        if (!deltas_.empty()) {
+            upload(deltas_.size() * sizeof(Delta));
+            scatter(0, deltas_.size());
+        }
+        if (request.update)
+            updateStatistics(request.dt, request.date);
+    } catch (const std::exception& e) {
+        error_ = e.what();
+        r.ok = false;
+        r.error = error_.c_str();
+    } catch (...) {
+        error_ = "unknown failure in the device statistics";
+        r.ok = false;
+        r.error = error_.c_str();
+    }
+    return r;
+}
+
+DwDeviceResult KokkosDwMarcher::sync(const DwDeviceSync& request) {
+    DwDeviceResult r;
+    try {
+        download(Group::Sums, Group::Stats);
+        toHost(Group::Sums, Group::Stats, request.host, request.stats);
+        ++syncs_;
+    } catch (const std::exception& e) {
+        error_ = e.what();
+        r.ok = false;
+        r.error = error_.c_str();
+    } catch (...) {
+        error_ = "unknown failure in the device state download";
+        r.ok = false;
+        r.error = error_.c_str();
+    }
+    return r;
+}
+
+DwDeviceResult KokkosDwMarcher::output(const DwDeviceOutput& request) {
+    DwDeviceResult r;
+    try {
+        results(request);
+        ++outputs_;
+    } catch (const std::exception& e) {
+        error_ = e.what();
+        r.ok = false;
+        r.error = error_.c_str();
+    } catch (...) {
+        error_ = "unknown failure in the device report output";
         r.ok = false;
         r.error = error_.c_str();
     }
@@ -710,13 +1031,17 @@ DwDeviceResult KokkosDwMarcher::pull(const DwDevicePull& request) {
             any = true;
             end = f.offset + f.elem * f.count;
         }
-        download(begin, end);
+        if (end > begin)
+            Kokkos::deep_copy(PinnedBytes(mirror_.data() + begin, end - begin),
+                              DevBytes(block_.data() + begin, end - begin));
+        const step::Stats none{};
         const unsigned char* m = mirror_.data();
         for (const Field& f : fields_) {
             const unsigned bit = pullBit(f.group);
             if (bit == 0 || f.offset < begin || f.offset >= end || f.count == 0)
                 continue;
-            std::memcpy(const_cast<void*>(f.host(request.host)), m + f.offset, f.elem * f.count);
+            std::memcpy(const_cast<void*>(f.host(request.host, none)), m + f.offset,
+                        f.elem * f.count);
             r.pulled |= bit;
         }
     } catch (const std::exception& e) {
@@ -736,8 +1061,8 @@ DwCourantResult KokkosDwMarcher::courantStep(const DwCourantStep& in) {
     try {
         // The host may have changed the state since the last execute().
         if (in.upload_all)
-            uploadAll(in.host);
-        else if (const std::size_t n = stage(in.host, false); n > 0)
+            uploadAll(in.host, in.stats);
+        else if (const std::size_t n = stage(in.host, in.stats, false, in.compare, false); n > 0)
             scatter(0, n);
         const step::Arrays D = d_;
         const double fixed = in.fixed_step;
@@ -785,8 +1110,10 @@ void KokkosDwMarcher::report() const {
     if (steps_ > 0)
         std::fprintf(stderr,
                      "[openswmm DW] %s marcher: %ld routing steps, %ld Picard iterations, %ld "
-                     "changed elements uploaded, concurrency %d\n",
-                     kLabel, steps_, iterations_, uploaded_, ExecSpace().concurrency());
+                     "changed elements uploaded, %ld steps on the reduced path, %ld host syncs, "
+                     "%ld report outputs, concurrency %d\n",
+                     kLabel, steps_, iterations_, uploaded_, reduced_steps_, syncs_, outputs_,
+                     ExecSpace().concurrency());
 }
 
 IDwDeviceMarcher* makeKokkosDwMarcher() {

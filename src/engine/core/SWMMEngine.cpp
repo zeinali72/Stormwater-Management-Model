@@ -2428,6 +2428,8 @@ int SWMMEngine::start(int save_results) noexcept {
         set_error(CFFI_ERR_HOTSTART, error.c_str());
         return CFFI_ERR_HOTSTART;
     }
+    // Decided once: whether the dynamic wave state may stay on the device between host reads.
+    router_.dwSolver().chooseReducedPath(ctx_, deviceStateReader());
     return SWMM_OK;
 }
 
@@ -2615,6 +2617,12 @@ int SWMMEngine::step(double* elapsed_time) noexcept {
         // End-of-run saves that need the engine checkpoint are written while
         // the engine still runs: the checkpoint can be taken only from a
         // running engine, and end() follows this ENDED step.
+        try {
+            router_.dwSolver().leaveReducedPath(ctx_);
+        } catch (const std::exception& e) {
+            set_error(SWMM_ERR_WRONG_STATE, e.what());
+            return SWMM_ERR_WRONG_STATE;
+        }
         if (const auto error = writeEndOfRunCheckpointSaves(); !error.empty()) {
             set_error(CFFI_ERR_HOTSTART, error.c_str());
             return CFFI_ERR_HOTSTART;
@@ -2741,6 +2749,9 @@ int SWMMEngine::step(double* elapsed_time) noexcept {
         bound_runtime_step();
         if (split_ && split_->role == SWMM_SPLIT_SURFACE)
             dt_next = split_->requested_dt;
+        // A reader that appeared since the last step takes the run off the reduced device path
+        // before its first host pass.
+        router_.dwSolver().beforeDeviceStep(ctx_, deviceStateReader());
         // Fire step-begin callback
         emit_progress();
         if (callbacks_.on_step_begin) {
@@ -5710,8 +5721,10 @@ void SWMMEngine::stepRouting(double dt_routing) {
     lidnode::prepareStep(ctx_, dt_routing, ctx_.climate_state.evap_rate);
 #endif
     tracePhase(SWMM_PHASE_LID_ADMISSION_PREPARED, ctx_.current_time, dt_routing);
-    // legacy routeFlow: the hydraulic old state rolls only on a routed step.
-    ctx_.save_hyd_state();
+    // legacy routeFlow: the hydraulic old state rolls only on a routed step. On the reduced device
+    // path the device rolls it.
+    if (!router_.dwSolver().reducedPath())
+        ctx_.save_hyd_state();
 #ifdef OPENSWMM_HAS_2D
     // Ordinary dynamic-wave volume averages endpoint net rates. Replace only
     // the source part of its old endpoint with this interval's held rate.
@@ -6192,7 +6205,7 @@ void SWMMEngine::accumulateNodeRoutingTotals(double half_step) noexcept {
  *          duration, and volume conveyed for links.
  *
  */
-void SWMMEngine::updateStatistics(double dt_routing) noexcept {
+void SWMMEngine::updateStatistics(double dt_routing) {
     const int np = ctx_.n_pollutants();
     // legacy stats_updateFlowStats(routingStep, getDateTime(NewRoutingTime)):
     // routing_execute has already advanced the clock, so a maximum is stamped
@@ -6201,7 +6214,24 @@ void SWMMEngine::updateStatistics(double dt_routing) noexcept {
     const double stat_date = datetime::addSeconds(
         ctx_.options.start_date, (ctx_.elapsed_ms + 1000.0 * dt_routing + 1.0) / 1000.0);
     // ...and only once the reporting period has begun (stats.c:445).
-    if (stat_date < ctx_.options.report_start)
+    const bool in_report = stat_date >= ctx_.options.report_start;
+    if (router_.dwSolver().reducedPath()) {
+        // The device keeps the per-element statistics. It takes the outfall inflows
+        // removeSystemOutflows rewrote on the host every step: the next step rolls them.
+        router_.dwSolver().deviceStatistics(ctx_, dt_routing, stat_date, in_report);
+        if (!in_report)
+            return;
+        ++ctx_.routing_stats.report_steps;
+        ctx_.routing_stats.report_time += dt_routing;
+        double sys_outfall_flow = 0.0;
+        for (int j = 0; j < ctx_.n_nodes(); ++j)
+            if (ctx_.nodes.type[static_cast<std::size_t>(j)] == NodeType::OUTFALL)
+                sys_outfall_flow += ctx_.nodes.inflow[static_cast<std::size_t>(j)];
+        ctx_.routing_stats.max_outfall_flow =
+            std::max(ctx_.routing_stats.max_outfall_flow, sys_outfall_flow);
+        return;
+    }
+    if (!in_report)
         return;
     ++ctx_.routing_stats.report_steps;
     ctx_.routing_stats.report_time += dt_routing;
@@ -7866,7 +7896,12 @@ void SWMMEngine::postOutputSnapshot(double /*dt_step*/) {
         // largest REPORTED depth of every node — interpolated to the report
         // time, in display units, as the REAL4 the .out stores. (Averages
         // mode, where legacy takes the period average, is not reproduced.)
-        {
+        // On the reduced dynamic wave device path the device forms it, and the node and link
+        // results below.
+        const bool device_output = router_.dwSolver().deviceOutput(
+            ctx_, reportWeight(ctx_.elapsed_ms - ctx_.old_elapsed_ms),
+            save_results_ && !plugins_.empty());
+        if (!device_output) {
             const double span = ctx_.elapsed_ms - ctx_.old_elapsed_ms;
             const double f = reportWeight(span);
             const double f1 = 1.0 - f;
@@ -7917,7 +7952,7 @@ void SWMMEngine::postOutputSnapshot(double /*dt_step*/) {
             // depth/volume/latflow/inflow time-weighted between old and new;
             // overflow is point-in-time. Volume interpolates the legacy-mapped
             // old/new volumes (junctions => 0, storage => curve volume).
-            {
+            if (!device_output) {
                 const int nN = ctx_.n_nodes();
                 snap.nodes.depth.resize(static_cast<std::size_t>(nN));
                 snap.nodes.head.resize(static_cast<std::size_t>(nN));
@@ -7959,14 +7994,15 @@ void SWMMEngine::postOutputSnapshot(double /*dt_step*/) {
                         f1_rt * ctx_.nodes.old_inflow[ui] + f_rt * ctx_.nodes.inflow[ui];
                 }
             }
-            snap.nodes.overflow = ctx_.nodes.overflow;
+            if (!device_output)
+                snap.nodes.overflow = ctx_.nodes.overflow;
 
             // Link results — legacy link_getResults (link.c:693-720):
             // depth/flow/volume time-weighted between old and new; velocity
             // computed FROM the interpolated q and y (not interpolated
             // itself); capacity from the interpolated depth; pump flow snaps
             // to old/new across on/off transitions; direction applied last.
-            {
+            if (!device_output) {
                 const int nL = ctx_.n_links();
                 snap.links.flow.resize(static_cast<std::size_t>(nL));
                 snap.links.depth.resize(static_cast<std::size_t>(nL));
@@ -8280,6 +8316,8 @@ void SWMMEngine::postOutputSnapshot(double /*dt_step*/) {
                     for (std::size_t uj = 0; uj < snap.links.volume.size(); ++uj)
                         tot_store += static_cast<float>(snap.links.volume[uj] * vol_ucf);
                 }
+                if (device_output)
+                    tot_store = router_.dwSolver().deviceStoredVolume();
                 snap.sys_storage = static_cast<double>(tot_store) / vol_ucf;
             }
 
@@ -8308,6 +8346,8 @@ void SWMMEngine::postOutputSnapshot(double /*dt_step*/) {
             // data directly (2D surface_* fields stay SI-native, untouched).
             const auto du = ucf::DisplayUnits::from(ctx_.options);
             convertSnapshotToDisplay(snap, du);
+            if (device_output)
+                router_.dwSolver().fillDeviceOutput(snap.nodes, snap.links);
 
             // Averages mode: overwrite node/link arrays with the float32
             // display-unit averages (legacy output_saveAvgResults). Must be
@@ -9658,6 +9698,12 @@ int SWMMEngine::end() noexcept {
         set_error(SWMM_ERR_WRONG_STATE, "swmm_engine_end: engine must be running or ended");
         return SWMM_ERR_WRONG_STATE;
     }
+    try {
+        router_.dwSolver().leaveReducedPath(ctx_);
+    } catch (const std::exception& e) {
+        set_error(SWMM_ERR_WRONG_STATE, e.what());
+        return SWMM_ERR_WRONG_STATE;
+    }
 
 #ifdef OPENSWMM_HAS_2D
     if (live_passive_exchange_ && live_passive_exchange_->preflightsHistory()) {
@@ -9884,6 +9930,11 @@ std::string SWMMEngine::writeHotstartSave(const HotstartSaveEntry& entry) {
         !entry.path.absolute.empty() ? entry.path.absolute : entry.path.original;
     if (sp.empty())
         return {};
+    try {
+        router_.dwSolver().syncHost(ctx_, false);
+    } catch (const std::exception& e) {
+        return std::string("SAVE HOTSTART: ") + e.what();
+    }
     if (!HotStartManager::may_write_hotstart(sp))
         return "SAVE HOTSTART: " + HotStartManager::last_io_error();
     const bool lid_restart =
@@ -10166,6 +10217,11 @@ std::string SWMMEngine::beginRestartRecording() {
 }
 
 std::string SWMMEngine::recordRestart(double requested) {
+    try {
+        router_.dwSolver().syncHost(ctx_, false);
+    } catch (const std::exception& e) {
+        return std::string("[RESTART] ") + e.what();
+    }
     bool full_continuation = ctx_.options.heat_transport || ctx_.frozen_ground.enabled();
 #ifdef OPENSWMM_HAS_2D
     full_continuation |= surface_router_.subsurface().independentClock();
@@ -10901,6 +10957,19 @@ int SWMMEngine::checkRoutingDiverged() noexcept {
         }
     }
 
+    // On the reduced device path the device counts the heads and flows beyond the bound; the
+    // host copy comes back only to name the element.
+    if (router_.dwSolver().reducedPath()) {
+        if (router_.dwSolver().deviceDiverged() == 0)
+            return SWMM_OK;
+        try {
+            router_.dwSolver().syncHost(ctx_, false);
+        } catch (const std::exception& e) {
+            set_error(SWMM_ERR_WRONG_STATE, e.what());
+            return SWMM_ERR_WRONG_STATE;
+        }
+    }
+
     const int nn = ctx_.n_nodes();
     for (int i = 0; i < nn; ++i) {
         const auto ui = static_cast<std::size_t>(i);
@@ -10933,6 +11002,51 @@ int SWMMEngine::checkRoutingDiverged() noexcept {
         return CFFI_ERR_NUMERICAL;
     }
     return SWMM_OK;
+}
+
+const char* SWMMEngine::deviceStateReader() const noexcept {
+    // A callback runs while a step does, where the context does not bring the state back.
+    if (callbacks_.on_step_begin || callbacks_.on_step_end || callbacks_.on_phase ||
+        callbacks_.on_progress || callbacks_.on_warning)
+        return "a callback";
+    if (ctx_.control_rules.count() > 0)
+        return "a control rule";
+    if (checkpoint_enabled_ || materialCheckpointNetwork())
+        return "the engine checkpoint";
+    if (router_.linkStepStatsEnabled())
+        return "LINK_STEPS statistics";
+    if (split_)
+        return "split execution";
+    if (process_component_host_)
+        return "a process component";
+    if (exchange_target_ >= 0.0)
+        return "an exchange target";
+    if (hasSourceDelivery())
+        return "2D source delivery";
+    // The report-time results reach only the binary output and the default report as float.
+    for (const auto* plugin : plugins_.output_plugins())
+        if (plugin != binary_output_plugin_)
+            return "an output plugin";
+    for (const auto* plugin : plugins_.report_plugins())
+        if (!dynamic_cast<const DefaultReportPlugin*>(plugin))
+            return "a report plugin";
+#ifdef OPENSWMM_HAS_2D
+    if (live_passive_exchange_ || runtime_water_driver_ || engine_source_stream_ ||
+        engine_source_history_ || surface_router_.runtimeActive())
+        return "a 2D runtime owner";
+#endif
+    return nullptr;
+}
+
+void SWMMEngine::syncDeviceState() noexcept {
+    if (step_active_ || !router_.dwSolver().reducedPath())
+        return;
+    try {
+        // The caller may write what it borrows, so the next step compares the host arrays.
+        router_.dwSolver().syncHost(ctx_, true);
+    } catch (const std::exception& e) {
+        set_error(SWMM_ERR_WRONG_STATE, e.what());
+    }
 }
 
 void SWMMEngine::write_open_failure_report() noexcept {

@@ -62,6 +62,8 @@ namespace openswmm {
 
 struct SimulationContext;
 class Router;
+struct NodeSnapshot;
+struct LinkSnapshot;
 
 namespace dynwave {
 
@@ -403,9 +405,9 @@ public:
     /**
      * @brief Bring solver-only arrays back from the device marcher, if the host copy is older.
      *
-     * While a marcher runs the steps, the public NodeData, LinkData and ConduitData arrays are
-     * current on the host after every step, but the solver's own arrays are current only on the
-     * device. Every reader of those arrays on the host calls this first. A no-op without a
+     * While a marcher runs the steps off the reduced path, the public NodeData, LinkData and
+     * ConduitData arrays are current on the host after every step, but the solver's own arrays
+     * are current only on the device. Every reader of those arrays on the host calls this first. A no-op without a
      * marcher, or when the host copy is already current.
      *
      * @param[in] groups kDwPull* bits (DwDeviceMarcher.hpp).
@@ -419,7 +421,59 @@ public:
      * Call after the host replaced the solver's or the context's routing state (a checkpoint
      * restore). The host must hold every array the device reads: pull them first.
      */
-    void invalidateDevice() noexcept { device_.current = false; }
+    void invalidateDevice() noexcept {
+        device_.current = false;
+        device_.host_stale = false;
+    }
+
+    /**
+     * @brief Decide, once before the run, whether the device marcher takes the reduced path.
+     *
+     * On it the host passes of a routing step over the routing state run on the device (the
+     * old-state roll, the step-start outfall rows, the heads, the divergence guard, the
+     * per-element statistics, the report-time results), and a step downloads only what the
+     * system sums read. A model with another per-step host reader of that state, one the engine
+     * names (`engine_reader`) or one the context shows, keeps the per-step download. Prints the
+     * path taken; a no-op without a marcher. Defined in dw/DwDeviceBinding.cpp, as the members
+     * below.
+     *
+     * @param[in] ctx The running context.
+     * @param[in] engine_reader The first per-step host reader the engine knows of, or null.
+     */
+    void chooseReducedPath(const SimulationContext& ctx, const char* engine_reader);
+
+    /// True while the device marcher runs on the reduced path.
+    bool reducedPath() const noexcept { return device_.marcher && device_.reduced; }
+
+    /// Before a step on the reduced path: leave it when a per-step host reader has appeared, or
+    /// bring the host up to date when a forcing will write the state. @throws std::runtime_error
+    void beforeDeviceStep(SimulationContext& ctx, const char* engine_reader);
+
+    /// Reduced path: bring the host's routing state, old values and statistics up to date; with
+    /// `written` the next device call compares them and uploads what the caller changed.
+    /// @throws std::runtime_error When the marcher fails.
+    void syncHost(SimulationContext& ctx, bool written);
+
+    /// Leave the reduced path after bringing the host up to date. @throws std::runtime_error
+    void leaveReducedPath(SimulationContext& ctx);
+
+    /// Reduced path: update the step's per-element statistics on the device (inside the reporting
+    /// period, `update`). False off the path. @throws std::runtime_error
+    bool deviceStatistics(SimulationContext& ctx, double dt, double date, bool update);
+
+    /// Reduced path, at a report time: form the node and link results on the device and update
+    /// the largest reported depths there; with `values`, download the results. False off the path.
+    /// @throws std::runtime_error When the marcher fails.
+    bool deviceOutput(SimulationContext& ctx, double weight, bool values);
+
+    /// After deviceOutput() with values: the REAL4 sum of the reported node and link volumes.
+    float deviceStoredVolume() const noexcept;
+
+    /// After deviceOutput() with values: the snapshot's node and link results, in display units.
+    void fillDeviceOutput(NodeSnapshot& nodes, LinkSnapshot& links) const;
+
+    /// Reduced path: nodes and links of the last device step beyond the divergence bound.
+    int deviceDiverged() const noexcept { return device_.diverged; }
 
 private:
     friend class ::openswmm::Router; // explicit internal checkpoint fields only
@@ -444,6 +498,13 @@ private:
 
     /// Sizes and the solver-only arrays of step::Arrays (the kDwPull* groups), for pull().
     step::Arrays solverArrays();
+
+    /// The context's statistics arrays the reduced path keeps on the device.
+    static step::Stats statArrays(SimulationContext& ctx);
+
+    /// The first run-time input the device loop does not cover (2D coupling, a forced outfall
+    /// stage or conduit seepage, an aquifer-coupled conduit), or null.
+    static const char* deviceUncovered(const SimulationContext& ctx);
 
     /**
      * @brief Check the run-time inputs the device loop does not cover, before a step.

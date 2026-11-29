@@ -24,7 +24,11 @@
  *          RECT_CLOSED section with one barrel, SURCHARGE_METHOD EXTRAN or SLOT. This version
  *          holds the link geometry stage, DWSolver::computeLinkGeometry, the momentum stage,
  *          DWSolver::momentumKernels, the node stages of the Picard loop, the outfall
- *          boundaries, and the Courant step of DWSolver::getRoutingStep.
+ *          boundaries, the Courant step of DWSolver::getRoutingStep, the host passes around the
+ *          loop that a device step takes over (the node state at the step start, the outfall
+ *          overflow, the node heads, the divergence guard), the per-element statistics of
+ *          SWMMEngine::updateStatistics and the report-time results of
+ *          SWMMEngine::postOutputSnapshot.
  *
  *          Each function keeps the floating-point expressions of the code it mirrors, in the same
  *          order, so the two give the same bits; the mirrored code is named in each comment, with
@@ -2061,6 +2065,342 @@ OPENSWMM_KERNEL_FN double courantCandidate(const Arrays& A, int k, double fixed_
     }
     const double t = nodeStep(A, k - A.n_conduits);
     return (t > 0.0 && t < fixed_step) ? t : fixed_step;
+}
+
+// ===========================================================================
+// Host passes around the Picard loop (Router::stepImpl, SWMMEngine::step)
+// ===========================================================================
+
+/**
+ * @brief The overflow Router::initNodeFlows (Routing.cpp:789) gives a node at the step start: the
+ *        stored volume above NodeData::rpt_full_volume, spread over the step.
+ *
+ * The device applies it at the outfalls only. A junction's overflow is written by the loop
+ * (junctionDepth) before anything reads it, and an in-scope node has no losses.
+ *
+ * @param[in] A Step arrays; node_overflow is written.
+ * @param[in] i Node index in [0, n_nodes).
+ * @param[in] dt Routing step, s.
+ */
+OPENSWMM_KERNEL_FN void startOverflow(const Arrays& A, int i, double dt) noexcept {
+    const double full_vol = A.node_rpt_full_volume[i];
+    if (A.node_volume[i] > full_vol && dt > 0.0) {
+        A.node_overflow[i] = (A.node_volume[i] - full_vol) / dt;
+    } else {
+        A.node_overflow[i] = 0.0;
+    }
+}
+
+/**
+ * @brief One node of node::computeHeads (Node.cpp:486), which Router::updateLinkStates
+ *        (Routing.cpp:1249) runs after the solver: head from invert and depth.
+ *
+ * @param[in] A Step arrays; node_head is written.
+ * @param[in] i Node index in [0, n_nodes).
+ */
+OPENSWMM_KERNEL_FN void nodeHead(const Arrays& A, int i) noexcept {
+    A.node_head[i] = A.node_invert[i] + A.node_depth[i];
+}
+
+/**
+ * @brief SWMMEngine::checkRoutingDiverged's test (SWMMEngine.cpp:10827): not finite, or beyond
+ *        1e9 in magnitude.
+ *
+ * `!(|v| <= 1e9)` is true for a NaN, an infinity and a finite value beyond the bound, as
+ * `!isfinite(v) || |v| > 1e9` is.
+ *
+ * @param[in] v A node head, ft, or a link flow, cfs.
+ * @return True when v counts as diverged.
+ */
+OPENSWMM_KERNEL_FN bool beyondBound(double v) noexcept {
+    return !(std::fabs(v) <= 1.0e9);
+}
+
+// ===========================================================================
+// Statistics (SWMMEngine::updateStatistics)
+// ===========================================================================
+
+/**
+ * @brief One node of SWMMEngine::updateStatistics (SWMMEngine.cpp:6167) for an in-scope node, a
+ *        junction or an outfall: depth, overflow, flooding, surcharge, inflow and outfall
+ *        statistics.
+ *
+ * Not a storage unit, so the storage volume and release statistics are skipped; no pollutant,
+ * so no load; no 2D source delivery, so the lateral pair is the two lateral inflows. The routing
+ * model is DYNWAVE, so a junction is surcharged once its water level reaches its crown.
+ *
+ * @param[in] A Step arrays at the end of the step.
+ * @param[in] S Statistics; node i's entries are updated.
+ * @param[in] i Node index in [0, n_nodes).
+ * @param[in] dt Routing step, s.
+ * @param[in] date The step's end date the maxima are stamped with.
+ */
+OPENSWMM_KERNEL_FN void nodeStatistics(const Arrays& A, const Stats& S, int i, double dt,
+                                       double date) noexcept {
+    const double cur_depth = A.node_depth[i];
+    S.node_sum_depth[i] += cur_depth;
+    if (cur_depth > S.node_max_depth[i]) {
+        S.node_max_depth[i] = cur_depth;
+        S.node_max_depth_date[i] = date;
+    }
+    if (A.node_overflow[i] > S.node_max_overflow[i]) {
+        S.node_max_overflow[i] = A.node_overflow[i];
+        S.node_max_overflow_date[i] = date;
+    }
+    if (!A.node_is_outfall[i]) {
+        if (A.node_volume[i] > A.node_full_volume[i] || A.node_overflow[i] > 0.0) {
+            S.node_time_flooded[i] += dt;
+            S.node_vol_flooded[i] += A.node_overflow[i] * dt;
+        }
+        if (cur_depth + A.node_invert[i] + constants::FUDGE >= A.node_crown_elev[i]) {
+            S.node_time_surcharged[i] += dt;
+        }
+    }
+
+    const double lat = A.node_lat_flow[i];
+    const double total_inflow = A.node_inflow[i];
+    if (std::fabs(lat) > std::fabs(S.node_max_lat_inflow[i]))
+        S.node_max_lat_inflow[i] = lat;
+    if (total_inflow > S.node_max_total_inflow[i]) {
+        S.node_max_total_inflow[i] = total_inflow;
+        S.node_max_inflow_date[i] = date;
+    }
+    const double lateral_pair = A.node_old_lat_flow[i] + lat;
+    S.node_lat_inflow_vol[i] += lateral_pair * 0.5 * dt;
+
+    if (A.node_is_outfall[i]) {
+        const double qi = A.node_inflow[i];
+        if (qi >= 0.001) { // legacy MIN_RUNOFF_FLOW, as the CPU code spells it
+            S.node_outfall_avg_flow[i] += qi;
+            if (qi > S.node_outfall_max_flow[i])
+                S.node_outfall_max_flow[i] = qi;
+            S.node_outfall_periods[i]++;
+        }
+    }
+}
+
+/**
+ * @brief link::getVelocity (Link.cpp:102) for an in-scope conduit: flow per barrel over the area
+ *        at the depth, zero at or below 0.01 ft.
+ *
+ * SWMMEngine::updateStatistics evaluates it on the section link::buildXSectParams gives, whose
+ * in-scope fields are those of sectionOf, through xsect::getAofY, which scalarAofY mirrors.
+ *
+ * @param[in] A Step arrays.
+ * @param[in] c Conduit index in [0, n_conduits).
+ * @param[in] flow Flow, cfs (the statistics pass hands its absolute value).
+ * @param[in] depth Depth, ft.
+ * @return Velocity, ft/s.
+ */
+OPENSWMM_KERNEL_FN double conduitVelocity(const Arrays& A, int c, double flow,
+                                          double depth) noexcept {
+    if (depth <= 0.01)
+        return 0.0;
+    // The CPU divides by max(barrels, 1) as an integer; conduit_barrels is that count.
+    const double q = flow / A.conduit_barrels[c];
+    const double area = scalarAofY(A.tables, sectionOf(A, c), depth);
+    if (area > constants::FUDGE)
+        return q / area;
+    return 0.0;
+}
+
+/**
+ * @brief One link of SWMMEngine::updateStatistics (SWMMEngine.cpp:6167) for an in-scope conduit:
+ *        flow, velocity, filling, volume, flow class, full and surcharge times, capacity limit,
+ *        normal-flow limit, inlet control and flow turns.
+ *
+ * A conduit, not a pump, and no pollutant. Its slot volume is zero under the dynamic wave
+ * router, so the slot terms add nothing. The routing model is DYNWAVE, so the capacity test
+ * takes the midpoint full bit (4) and the heads of the two end nodes.
+ *
+ * @param[in] A Step arrays at the end of the step (node heads included).
+ * @param[in] S Statistics; conduit c's entries are updated.
+ * @param[in] c Conduit index in [0, n_conduits); in scope, the link index.
+ * @param[in] dt Routing step, s.
+ * @param[in] date The step's end date the maximum flow is stamped with.
+ */
+OPENSWMM_KERNEL_FN void conduitStatistics(const Arrays& A, const Stats& S, int c, double dt,
+                                          double date) noexcept {
+    const double q = std::fabs(A.link_flow[c]);
+    if (q > S.link_max_flow[c]) {
+        S.link_max_flow[c] = q;
+        S.link_max_flow_date[c] = date;
+    }
+    S.link_vol_flow[c] += q * dt;
+
+    const double vel = conduitVelocity(A, c, q, A.link_depth[c]);
+    if (vel > S.link_max_veloc[c])
+        S.link_max_veloc[c] = vel;
+
+    const double y_full = A.conduit_y_full[c];
+    const double d = A.link_depth[c];
+    const double filling = (y_full > 0.0) ? d / y_full : 0.0;
+    if (filling > S.link_max_filling[c])
+        S.link_max_filling[c] = filling;
+
+    S.link_vol_dt[c] += A.link_volume[c] * dt;
+
+    const int fc = static_cast<int>(A.flow_class[c]);
+    if (fc >= 0 && fc < kFlowClasses)
+        S.link_flow_class[c * kFlowClasses + fc] += dt;
+    if (q >= A.conduit_q_full[c] * A.conduit_barrels[c])
+        S.link_time_full_both[c] += dt;
+
+    const std::int8_t fs = A.full_state[c];
+    const bool up_full = (fs & 1) != 0;
+    const bool dn_full = (fs & 2) != 0;
+    if (up_full && dn_full) {
+        S.link_time_surcharged[c] += dt;
+        S.link_time_full_upstream[c] += dt;
+        S.link_time_full_dnstream[c] += dt;
+    } else if (up_full) {
+        S.link_time_full_upstream[c] += dt;
+    } else if (dn_full) {
+        S.link_time_full_dnstream[c] += dt;
+    }
+    if ((fs & 4) != 0) {
+        bool cap_ltd = true;
+        const int n1 = A.conduit_n1[c];
+        const int n2 = A.conduit_n2[c];
+        if (n1 >= 0 && n2 >= 0) {
+            const double h1h = A.node_head[n1];
+            const double h2h = A.node_head[n2];
+            const double len = A.conduit_cd_length[c];
+            const double slp = std::fabs(A.conduit_slope[c]);
+            cap_ltd = (h1h - h2h) > slp * len;
+        }
+        if (cap_ltd)
+            S.link_time_capacity_limited[c] += dt;
+    }
+
+    if (A.normal_flow_limited[c])
+        S.link_norm_ltd[c] += dt;
+    if (A.inlet_control[c])
+        S.link_inlet_ctrl[c] += dt;
+
+    const double dq = A.link_flow[c] - A.conduit_old_flow[c];
+    const int old_sign = S.link_flow_turn_sign[c];
+    const int new_sign = (dq > 0.0) ? 1 : ((dq < 0.0) ? -1 : 0);
+    S.link_flow_turn_sign[c] = new_sign;
+    if (std::fabs(dq) > 0.001 && old_sign * new_sign < 0)
+        ++S.link_flow_turns[c];
+}
+
+// ===========================================================================
+// Report-time results (SWMMEngine::postOutputSnapshot)
+// ===========================================================================
+
+/**
+ * @brief SWMMEngine::reportedNodeVolume(i, depth, volume) (SWMMEngine.cpp:13233) for an in-scope
+ *        node under DYNWAVE: no chamber area, not a storage unit, not 2D-coupled.
+ *
+ * A ponding node reports its volume; any other the legacy convention, rpt_full_volume scaled by
+ * the depth over the full depth (0 for a plain junction).
+ *
+ * @param[in] A Step arrays.
+ * @param[in] i Node index in [0, n_nodes).
+ * @param[in] depth Node depth, ft.
+ * @param[in] volume Node volume, ft3.
+ * @return Reported volume, ft3.
+ */
+OPENSWMM_KERNEL_FN double reportedVolume(const Arrays& A, int i, double depth,
+                                         double volume) noexcept {
+    const double fd = A.node_full_depth[i];
+    if (!(fd > 0.0))
+        return 0.0;
+    if (A.allow_ponding && A.node_ponded_area[i] > 0.0 && depth > fd)
+        return volume;
+    return A.node_rpt_full_volume[i] * (depth / fd);
+}
+
+/**
+ * @brief link::getCapacity (Link.cpp:180) for an in-scope conduit: area at the depth over the
+ *        full area.
+ *
+ * @param[in] A Step arrays.
+ * @param[in] c Conduit index in [0, n_conduits).
+ * @param[in] depth Depth, ft.
+ * @return Fraction of the full area.
+ */
+OPENSWMM_KERNEL_FN double conduitCapacity(const Arrays& A, int c, double depth) noexcept {
+    const Section xs = sectionOf(A, c);
+    if (xs.y_full <= 0.0)
+        return 0.0;
+    const double area = scalarAofY(A.tables, xs, depth);
+    if (xs.a_full <= 0.0)
+        return 0.0;
+    return area / xs.a_full;
+}
+
+/**
+ * @brief One node of SWMMEngine::postOutputSnapshot (SWMMEngine.cpp:7816) at a report time: its
+ *        largest reported depth, and its results in display units as the binary output stores
+ *        them (convertSnapshotToDisplay, then the cast to float).
+ *
+ * The largest reported depth (NodeData::stat_max_rpt_depth) is the float of the interpolated
+ * depth in display units, as the CPU forms it before the snapshot.
+ *
+ * @param[in] A Step arrays at the end of the step, with the step's start state.
+ * @param[in] S Statistics; node i's largest reported depth is updated.
+ * @param[in] i Node index in [0, n_nodes).
+ * @param[in] f The report instant's weight on the end state.
+ * @param[in] length,flow,volume Display factors (ucf::DisplayUnits).
+ * @param[in] signed_heads REPORT_SIGNED_HEADS: the head is interpolated from the node head.
+ * @param[out] out kDwNodeOutputs blocks of n_nodes floats, or null for the depth statistic only.
+ */
+OPENSWMM_KERNEL_FN void nodeOutput(const Arrays& A, const Stats& S, int i, double f, double length,
+                                   double flow, double volume, bool signed_heads,
+                                   float* out) noexcept {
+    const double f1 = 1.0 - f;
+    const double y = f1 * A.node_old_depth[i] + f * A.node_depth[i];
+    const float z = static_cast<float>(y * length);
+    if (z > S.node_max_rpt_depth[i])
+        S.node_max_rpt_depth[i] = z;
+    if (out == nullptr)
+        return;
+    const int n = A.n_nodes;
+    const double inv = A.node_invert[i];
+    const double head =
+        signed_heads ? inv + f1 * A.node_old_depth[i] + f * (A.node_head[i] - inv) : inv + y;
+    const double v =
+        f1 * (reportedVolume(A, i, A.node_old_depth[i], A.node_old_volume[i]) +
+              A.node_old_held_volume[i]) +
+        f * (reportedVolume(A, i, A.node_depth[i], A.node_volume[i]) + A.node_held_volume[i]);
+    out[i] = z;
+    out[n + i] = static_cast<float>(head * length);
+    out[2 * n + i] = static_cast<float>(v * volume);
+    out[3 * n + i] =
+        static_cast<float>((f1 * A.node_old_lat_flow[i] + f * A.node_lat_flow[i]) * flow);
+    out[4 * n + i] = static_cast<float>((f1 * A.node_old_inflow[i] + f * A.node_inflow[i]) * flow);
+    out[5 * n + i] = static_cast<float>(A.node_overflow[i] * flow);
+}
+
+/**
+ * @brief One conduit of SWMMEngine::postOutputSnapshot (SWMMEngine.cpp:7816) at a report time:
+ *        link_getResults' depth, flow and volume interpolated, the velocity and capacity from
+ *        the interpolated values, the link direction applied, in display units as float.
+ *
+ * @param[in] A Step arrays at the end of the step, with the step's start state.
+ * @param[in] c Conduit index in [0, n_conduits); in scope, the link index.
+ * @param[in] f The report instant's weight on the end state.
+ * @param[in] length,flow,volume Display factors (ucf::DisplayUnits).
+ * @param[out] out kDwLinkOutputs blocks of n_conduits floats.
+ */
+OPENSWMM_KERNEL_FN void conduitOutput(const Arrays& A, int c, double f, double length, double flow,
+                                      double volume, float* out) noexcept {
+    const double f1 = 1.0 - f;
+    const double y = f1 * A.link_old_depth[c] + f * A.link_depth[c];
+    const double q = f1 * A.conduit_old_flow[c] + f * A.link_flow[c];
+    const double v = f1 * A.link_old_volume[c] + f * A.link_volume[c];
+    const double veloc = conduitVelocity(A, c, q, y);
+    const double cap = conduitCapacity(A, c, y);
+    const double dir = static_cast<double>(A.conduit_direction[c]);
+    const int n = A.n_conduits;
+    out[c] = static_cast<float>(q * dir * flow);
+    out[n + c] = static_cast<float>(y * length);
+    out[2 * n + c] = static_cast<float>(veloc * dir * length);
+    out[3 * n + c] = static_cast<float>(v * volume);
+    out[4 * n + c] = static_cast<float>(cap);
 }
 
 } // namespace openswmm::dynwave::step

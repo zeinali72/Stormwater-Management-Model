@@ -51,9 +51,22 @@ struct DwDeviceLink {
     /// The device holds the latest state; false: the host does, and the next device call
     /// uploads all of it.
     bool current = false;
-    /// With current: the kDwPull* groups of solver-only arrays the host holds as well. The
-    /// public arrays are current on the host after every device call.
+    /// With current: the kDwPull* groups of solver-only arrays the host holds as well. Off the
+    /// reduced path the public arrays are current on the host after every device call.
     unsigned host_groups = 0;
+    /// The reduced path (DWSolver::chooseReducedPath): the host's step passes over the routing
+    /// state run on the device, and only the arrays the system sums read come back each step.
+    bool reduced = false;
+    /// Reduced path: the device holds public arrays, old values and statistics newer than the
+    /// host's; DWSolver::syncHost brings them back.
+    bool host_stale = false;
+    /// Reduced path: the host's arrays were brought back and may have been written since; the
+    /// next device call compares them and uploads the changes.
+    bool host_written = false;
+    /// Reduced path: nodes and links of the last step beyond the divergence bound.
+    int diverged = 0;
+    /// Reduced path: the last report time's results (DWSolver::deviceOutput).
+    std::vector<float> output;
 
     DwDeviceLink() = default;
     DwDeviceLink(const DwDeviceLink& other);

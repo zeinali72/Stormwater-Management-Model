@@ -34,6 +34,13 @@
  *          - the solver-only arrays stay on the device; pull() brings them back when the host
  *            needs them (a checkpoint, a fallback to the CPU loop, [REPORT] LINK_STEPS).
  *
+ *          A model with no other per-step host reader of that state takes the reduced path
+ *          (DwDeviceStep::reduced): the device also rolls the state at the step start, sets the
+ *          outfall rows the host would set and recomputes the node heads, keeps the per-element
+ *          statistics (statistics()), forms the report-time results as float (output()), and
+ *          execute() downloads only the arrays the host's system sums read. Every other host
+ *          reader asks sync() for the rest first.
+ *
  *          The marcher lives in the GPU plugin (src/engine/hydraulics/dw/gpu), so this header
  *          carries no Kokkos and no engine types: plain structs of raw pointers (DwStepArrays.hpp)
  *          that cross the plugin boundary as-is.
@@ -84,6 +91,62 @@ struct DwDeviceStep {
     /// the public state arrays (step::Arrays node depth to normal_flow_limited that NodeData,
     /// LinkData and ConduitData own) hold the step's result.
     step::Arrays host{};
+
+    /// The reduced path: the host has not rolled the state, set the outfall rows or the heads.
+    /// The device rolls the old values (NodeData and LinkData save_hyd_state; the old lateral
+    /// inflows from its own copy), applies the outfall overflow of Router::initNodeFlows and the
+    /// depths of outfall::setAllOutfallDepths, runs the loop, recomputes every head
+    /// (Router::updateLinkStates) and downloads only what the host's system sums read: the node
+    /// depth, volume, held volume, inflow, outflow and overflow and the link volume. The other
+    /// public arrays, the old values and the statistics stay on the device until sync().
+    bool reduced = false;
+
+    /// Reduced path only: the host's state arrays were brought up to date (sync()) and may have
+    /// been written since. The marcher compares them with what it holds and uploads the changes
+    /// before the roll, as on the per-step path. The per-step inputs the host owns (settings,
+    /// losses, outfall rows) are compared on every call either way.
+    bool compare = false;
+
+    /// The host's statistics arrays: uploaded with upload_all.
+    step::Stats stats{};
+};
+
+/// One statistics() call: the per-element statistics of one routing step on the device.
+struct DwDeviceStats {
+    double dt = 0.0;     ///< routing step, s
+    double date = 0.0;   ///< the step's end date the maxima are stamped with
+    bool update = false; ///< the step is inside the reporting period: update the statistics
+
+    /// The host's arrays (DWSolver::deviceArrays). Before the update, the outfall rows of the
+    /// node inflow are compared with the device's and the changes uploaded: the host's routing
+    /// mass balance (removeSystemOutflows) rewrites a backflowing outfall's inflow.
+    step::Arrays host{};
+};
+
+/// One sync(): bring every public array, the old values and the statistics to the host.
+struct DwDeviceSync {
+    step::Arrays host{}; ///< host arrays to fill (DWSolver::deviceArrays)
+    step::Stats stats{}; ///< host statistics arrays to fill
+};
+
+/// Node results output() writes per node (SWMMEngine::postOutputSnapshot), in this order: depth,
+/// head, volume, lateral inflow, total inflow, overflow.
+inline constexpr int kDwNodeOutputs = 6;
+/// Link results output() writes per conduit, in this order: flow, depth, velocity, volume,
+/// capacity.
+inline constexpr int kDwLinkOutputs = 5;
+
+/// One output(): the node and link results of a report time on the reduced path.
+struct DwDeviceOutput {
+    double weight = 1.0;       ///< the report instant's weight on the step's end state
+    double length = 1.0;       ///< ucf::DisplayUnits::length
+    double flow = 1.0;         ///< ucf::DisplayUnits::flow
+    double volume = 1.0;       ///< ucf::DisplayUnits::volume
+    bool signed_heads = false; ///< SimulationOptions::report_signed_heads
+    /// Host buffer for the results in display units as float, field by field: kDwNodeOutputs
+    /// blocks of n_nodes, then kDwLinkOutputs blocks of n_conduits. Null: the device updates only
+    /// NodeData::stat_max_rpt_depth.
+    float* values = nullptr;
 };
 
 /// What the Picard loop reports back, mirroring the CPU loop's locals.
@@ -91,7 +154,10 @@ struct DwDeviceResult {
     int iterations = 0;     ///< Picard iterations performed
     bool converged = false; ///< the last iteration converged
     unsigned pulled = 0;    ///< solver-only groups (kDwPull*) also brought back to the host
-    bool ok = true;         ///< false: `error` says why; the host arrays are unspecified
+    /// Reduced path: nodes whose head and links whose flow fail SWMMEngine::checkRoutingDiverged's
+    /// bound (step::beyondBound), counted on the device.
+    int diverged = 0;
+    bool ok = true; ///< false: `error` says why; the host arrays are unspecified
     const char* error = nullptr;
 };
 
@@ -100,6 +166,10 @@ struct DwCourantStep {
     double fixed_step = 0.0;     ///< ROUTING_STEP, s; only a smaller step counts
     double courant_factor = 0.0; ///< the COURANT factor applied to each link's step
     bool upload_all = false;     ///< as DwDeviceStep::upload_all
+    /// Reduced path: false when the host's public arrays are older than the device's, so they
+    /// are not compared (DwDeviceStep::compare).
+    bool compare = true;
+    step::Stats stats{}; ///< host statistics arrays, uploaded with upload_all
 
     /// Every array, as in DwDeviceStep. The search reads the node depths and the link flows and
     /// volumes as the host holds them now; it changes no state.
@@ -148,6 +218,19 @@ public:
 
     /// Copy solver-only arrays from the device to the host. The device keeps its copy.
     virtual DwDeviceResult pull(const DwDevicePull& request) = 0;
+
+    /// Reduced path: update the per-element statistics of the step just run on the device.
+    virtual DwDeviceResult statistics(const DwDeviceStats& request) = 0;
+
+    /// Reduced path: copy every public array, the old values and the statistics to the host.
+    /// The device keeps its copy.
+    virtual DwDeviceResult sync(const DwDeviceSync& request) = 0;
+
+    /// Reduced path: at a report time, interpolate the node and link results between the step's
+    /// start and end state, convert them to display units and cast them to float on the device,
+    /// as SWMMEngine::postOutputSnapshot and the binary output do, and download them; update
+    /// NodeData::stat_max_rpt_depth on the device.
+    virtual DwDeviceResult output(const DwDeviceOutput& request) = 0;
 
     /// Short backend label for logs, e.g. "omp" or "cuda".
     virtual const char* label() const noexcept = 0;
