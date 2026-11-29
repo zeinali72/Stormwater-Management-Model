@@ -34,7 +34,7 @@ The marcher keeps every array in one device block with a pinned host mirror. The
 
 On the reduced path `Router::execute` and the engine skip the passes the device takes over (table above), and each step downloads nine sums and the count of diverged elements. The statistics kernels (`nodeStatistics`, `conduitStatistics`) mirror `SWMMEngine::updateStatistics` in FP64. At a report time `nodeOutput` and `conduitOutput` interpolate, convert and cast to float as `postOutputSnapshot` and the binary output do, and only those floats come back. Every other host read brings the whole state back first: `SWMMEngine::context()`, which every API call goes through, a hot start save, a restart record, the name of a diverged element and the end of the run. A host write after such a read is compared and uploaded at the next step. A reader that appears during the run (`DWSolver::deviceUncovered`) leaves the reduced path for the rest of it, and a link flow or setting forced through the API brings the state back before the step.
 
-On a generated network of 100 000 conduits (90 % CIRCULAR, 10 % RECT_CLOSED) a CUDA routing step takes 12.8 ms on an NVIDIA RTX 4090, against 22.4 ms for the CPU solver on 16 threads of an Intel Core i9-14900K.
+On a generated network of 100 000 conduits (90 % CIRCULAR, 10 % RECT_CLOSED) a CUDA routing step takes 5.4 ms on an NVIDIA RTX 4090 on the reduced path, against 24.0 ms for the CPU solver on 16 threads of an Intel Core i9-14900K.
 
 ## Identity gate
 
