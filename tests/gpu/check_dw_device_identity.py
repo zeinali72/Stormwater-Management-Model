@@ -11,6 +11,13 @@ match too, and a second pair of runs starts at that time from it (USE HOTSTART, 
 its own file) and must match in the same three files. With --append a file's text is added to the
 deck, for example a [CONTROLS] section.
 
+One allowance: when the device run took the reduced path, the External Inflow, External Outflow,
+Flooding Loss, Final Stored Volume and Continuity Error rows of the Flow Routing Continuity table
+may differ by one unit in the last printed digit of each number. There the device forms the system
+sums those rows print in a fixed tree order rather than the CPU's node order, so a total may round
+the other way. Every other line, the binary output and the hot start must match exactly. The lines
+that use the allowance are listed.
+
 The device run must load the requested backend's marcher and step with it; on the OpenMP backend
 the marcher must also run on the requested thread count. With --expect-path it must also take that
 path: "reduced" (every step keeps the routing state on the device between host reads) or
@@ -35,6 +42,13 @@ VOLATILE = re.compile(r"Analysis begun|Analysis ended|Total elapsed")
 # concurrency (the OpenMP thread count).
 MARCHER = re.compile(r"\[openswmm DW\] (\w+) marcher: (\d+) routing steps.*, concurrency (\d+)")
 REDUCED = re.compile(r"(\d+) steps on the reduced path")
+# The Flow Routing Continuity table, from its title to its error line; the rows of it that print
+# the device's system sums on the reduced path; a printed number.
+CONTINUITY = re.compile(r"Flow Routing Continuity")
+CONTINUITY_END = re.compile(r"Continuity Error \(%\)")
+SUMMED_ROW = re.compile(r"^\s*(External Inflow|External Outflow|Flooding Loss|Final Stored Volume|"
+                        r"Continuity Error \(%\)) \.")
+NUMBER = re.compile(r"-?\d+\.(\d+)")
 
 
 def forced_deck(text, forced, files=("SAVE HOTSTART end_state.hsf NATIVE",), report_all=False):
@@ -88,6 +102,40 @@ def same_hotstart(a, b):
     """
     x, y = a.read_bytes(), b.read_bytes()
     return len(x) == len(y) and x[:20] == y[:20] and x[28:-4] == y[28:-4]
+
+
+def continuity_lines(lines):
+    """Indices of the Flow Routing Continuity table's rows that print the system sums."""
+    for start, line in enumerate(lines):
+        if CONTINUITY.search(line):
+            for end in range(start, len(lines)):
+                if CONTINUITY_END.search(lines[end]):
+                    return {k for k in range(start, end + 1) if SUMMED_ROW.search(lines[k])}
+    return set()
+
+
+def reduced_steps(log):
+    """Routing steps the device marcher ran on the reduced path, from its end-of-run line."""
+    marcher = MARCHER.search(log)
+    reduced = REDUCED.search(marcher.group(0)) if marcher else None
+    return int(reduced.group(1)) if reduced else 0
+
+
+def within_last_digit(a, b):
+    """The largest difference between the numbers of two lines when the lines differ only in
+    numbers printed with the same decimals, each by at most one unit in its last digit; None
+    otherwise."""
+    if NUMBER.sub("#", a) != NUMBER.sub("#", b):
+        return None
+    largest = 0.0
+    for x, y in zip(NUMBER.finditer(a), NUMBER.finditer(b)):
+        if len(x.group(1)) != len(y.group(1)):
+            return None
+        difference = abs(float(x.group(0)) - float(y.group(0)))
+        if difference > 10.0 ** -len(x.group(1)) * (1 + 1e-9):
+            return None
+        largest = max(largest, difference)
+    return largest
 
 
 def stable_report(path):
@@ -221,7 +269,8 @@ def main():
                                          f"path, not {wanted}{suffix}")
 
     failures = []
-    for suffix, items, _ in pairs:
+    relaxed = []
+    for suffix, items, pair_logs in pairs:
         for item in items:
             a, b = args.output / ("cpu" + suffix) / item, args.output / ("device" + suffix) / item
             what = item + suffix
@@ -238,17 +287,33 @@ def main():
         if args.expect_refusal is not None:
             # The refusal itself is one extra warning line in the device report.
             dev_lines = [line for line in dev_lines if args.expect_refusal not in line]
-        if cpu_lines != dev_lines:
-            differing = [f"  cpu:    {a}\n  device: {b}"
-                         for a, b in zip(cpu_lines, dev_lines) if a != b]
+        allowed = set()
+        if len(cpu_lines) == len(dev_lines) and reduced_steps(pair_logs["device"]) > 0:
+            allowed = continuity_lines(cpu_lines)
+        differing = []
+        for k, (a, b) in enumerate(zip(cpu_lines, dev_lines)):
+            if a == b:
+                continue
+            difference = within_last_digit(a, b) if k in allowed else None
+            if difference is None:
+                differing.append(f"  cpu:    {a}\n  device: {b}")
+            else:
+                relaxed.append(f"report{suffix} continuity line within one unit in the last "
+                               f"digit (largest difference {difference:g}):\n  cpu:    {a}\n"
+                               f"  device: {b}")
+        if differing or len(cpu_lines) != len(dev_lines):
             failures.append("report%s differs (%d lines, lengths %d/%d)\n%s" % (
                 suffix, len(differing), len(cpu_lines), len(dev_lines),
                 "\n".join(differing[:10])))
     if failures:
         raise AssertionError(f"{name} [{args.backend}, {args.threads} threads]:\n" +
                              "\n".join(failures))
+    for line in relaxed:
+        print(line)
     what = "refuses and runs the CPU solver" if args.expect_refusal else "matches the CPU solver"
     files = "binary output, NATIVE hot start, report"
+    if relaxed:
+        files += f" ({len(relaxed)} continuity lines within one unit in the last digit)"
     if args.expect_path:
         files += f"; {args.expect_path} path"
     if args.hotstart_restart:
