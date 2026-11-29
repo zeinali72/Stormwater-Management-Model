@@ -1003,7 +1003,9 @@ endif()
 # Classic dynamic wave device backend (hydraulics/dw/gpu): DW_BACKEND OMP runs the Picard loop and
 # the Courant step search on the plugin, and must reproduce the CPU solver bit for bit (binary
 # output, end-of-run hot start, report) at one thread and at several, and must name what it does
-# not support and leave it to the CPU solver.
+# not support and leave it to the CPU solver. A model with no per-step host reader of the routing
+# state keeps it on the device between host reads (the reduced path); water quality, groundwater
+# and control rules read it every step, so those runs must take the per-step path.
 if(OPENSWMM_BUILD_GPU_PLUGIN AND OPENSWMM_GPU_BACKEND STREQUAL "omp" AND TARGET openswmm
         AND TARGET openswmm_gpu_omp)
     set(_dw_device_geometry_us
@@ -1014,7 +1016,11 @@ if(OPENSWMM_BUILD_GPU_PLUGIN AND OPENSWMM_GPU_BACKEND STREQUAL "omp" AND TARGET 
     set(_dw_device_si_dw_quality "${PROJECT_SOURCE_DIR}/tests/parity/corpus/decks/si_dw_quality.inp")
     set(_dw_device_b8_aq_probe "${PROJECT_SOURCE_DIR}/python/tests/legacy/output/b8_aq_probe.inp")
     # SAVE HOTSTART refuses a heat transport run outside a native checkpoint.
-    set(_dw_device_si_dw_quality_args --option HEAT_TRANSPORT=NO)
+    set(_dw_device_si_dw_quality_args --option HEAT_TRANSPORT=NO --expect-path per-step)
+    set(_dw_device_b8_aq_probe_args --expect-path per-step)
+    foreach(_case geometry_us geometry_si slot_surcharge)
+        set(_dw_device_${_case}_args --expect-path reduced)
+    endforeach()
     foreach(_case geometry_us geometry_si slot_surcharge si_dw_quality b8_aq_probe)
         add_test(NAME test_engine_dw_device_${_case}_t1
             COMMAND ${Python3_EXECUTABLE}
@@ -1038,6 +1044,7 @@ if(OPENSWMM_BUILD_GPU_PLUGIN AND OPENSWMM_GPU_BACKEND STREQUAL "omp" AND TARGET 
                 --plugin-dir $<TARGET_FILE_DIR:openswmm_gpu_omp>
                 --input ${_dw_device_${_case}}
                 --threads 4
+                --expect-path reduced
                 --output ${CMAKE_CURRENT_BINARY_DIR}/dw_device_${_case}_t4)
         set_tests_properties(test_engine_dw_device_${_case}_t4 PROPERTIES
             LABELS "unit;gpu;parity" TIMEOUT 300 RUN_SERIAL TRUE)
@@ -1054,6 +1061,7 @@ if(OPENSWMM_BUILD_GPU_PLUGIN AND OPENSWMM_GPU_BACKEND STREQUAL "omp" AND TARGET 
                 --threads 4
                 --option ROUTING_STEP=30
                 --option VARIABLE_STEP=0.75
+                --expect-path reduced
                 --output ${CMAKE_CURRENT_BINARY_DIR}/dw_device_${_case}_courant_t4)
         set_tests_properties(test_engine_dw_device_${_case}_courant_t4 PROPERTIES
             LABELS "unit;gpu;parity" TIMEOUT 300 RUN_SERIAL TRUE)
@@ -1069,6 +1077,7 @@ if(OPENSWMM_BUILD_GPU_PLUGIN AND OPENSWMM_GPU_BACKEND STREQUAL "omp" AND TARGET 
             --threads 1
             --hotstart-restart "01/01/2024 01:30:00"
             --report-all
+            --expect-path reduced
             --output ${CMAKE_CURRENT_BINARY_DIR}/dw_device_geometry_si_hotstart_restart_t1)
     add_test(NAME test_engine_dw_device_geometry_us_controls_t1
         COMMAND ${Python3_EXECUTABLE}
@@ -1079,6 +1088,7 @@ if(OPENSWMM_BUILD_GPU_PLUGIN AND OPENSWMM_GPU_BACKEND STREQUAL "omp" AND TARGET 
             --threads 1
             --append ${CMAKE_CURRENT_SOURCE_DIR}/data/dw_device/geometry_us_controls.txt
             --report-all
+            --expect-path per-step
             --output ${CMAKE_CURRENT_BINARY_DIR}/dw_device_geometry_us_controls_t1)
     set_tests_properties(test_engine_dw_device_geometry_si_hotstart_restart_t1
         test_engine_dw_device_geometry_us_controls_t1 PROPERTIES

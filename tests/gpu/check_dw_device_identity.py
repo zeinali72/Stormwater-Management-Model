@@ -12,7 +12,9 @@ its own file) and must match in the same three files. With --append a file's tex
 deck, for example a [CONTROLS] section.
 
 The device run must load the requested backend's marcher and step with it; on the OpenMP backend
-the marcher must also run on the requested thread count.
+the marcher must also run on the requested thread count. With --expect-path it must also take that
+path: "reduced" (every step keeps the routing state on the device between host reads) or
+"per-step" (every step downloads it).
 
 With --expect-refusal the plugin run must instead name the unsupported item and fall back to the
 CPU solver.
@@ -32,6 +34,7 @@ VOLATILE = re.compile(r"Analysis begun|Analysis ended|Total elapsed")
 # Printed by the plugin's marcher when it is destroyed: backend, steps and execution space
 # concurrency (the OpenMP thread count).
 MARCHER = re.compile(r"\[openswmm DW\] (\w+) marcher: (\d+) routing steps.*, concurrency (\d+)")
+REDUCED = re.compile(r"(\d+) steps on the reduced path")
 
 
 def forced_deck(text, forced, files=("SAVE HOTSTART end_state.hsf NATIVE",), report_all=False):
@@ -110,6 +113,8 @@ def main():
                         help="also save a hot start at this time and restart a second run from it")
     parser.add_argument("--report-all", action="store_true",
                         help="report every node and link in the binary output")
+    parser.add_argument("--expect-path", choices=("reduced", "per-step"), default=None,
+                        help="the device run must take this path at every step")
     args = parser.parse_args()
     # The engine runs inside each run folder, so every path must be absolute.
     args.engine = args.engine.resolve()
@@ -207,6 +212,13 @@ def main():
             if args.backend.lower() == "omp" and int(marcher.group(3)) != args.threads:
                 raise AssertionError(f"the OpenMP marcher ran on {marcher.group(3)} threads, "
                                      f"not {args.threads}{suffix}")
+            if args.expect_path:
+                reduced = REDUCED.search(marcher.group(0))
+                steps = int(reduced.group(1)) if reduced else 0
+                wanted = int(marcher.group(2)) if args.expect_path == "reduced" else 0
+                if steps != wanted:
+                    raise AssertionError(f"{steps} of {marcher.group(2)} steps took the reduced "
+                                         f"path, not {wanted}{suffix}")
 
     failures = []
     for suffix, items, _ in pairs:
@@ -237,6 +249,8 @@ def main():
                              "\n".join(failures))
     what = "refuses and runs the CPU solver" if args.expect_refusal else "matches the CPU solver"
     files = "binary output, NATIVE hot start, report"
+    if args.expect_path:
+        files += f"; {args.expect_path} path"
     if args.hotstart_restart:
         files += "; mid-run hot start and the run restarted from it"
     print(f"{name}: {args.backend} backend at {args.threads} thread(s) {what} ({files})")
