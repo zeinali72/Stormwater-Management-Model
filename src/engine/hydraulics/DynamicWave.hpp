@@ -431,8 +431,8 @@ public:
      *
      * On it the host passes of a routing step over the routing state run on the device (the
      * old-state roll, the step-start outfall rows, the heads, the divergence guard, the
-     * per-element statistics, the report-time results), and a step downloads only what the
-     * system sums read. A model with another per-step host reader of that state, one the engine
+     * per-element statistics, the report-time results, the node totals and the system sums),
+     * and a step downloads only those sums. A model with another per-step host reader of that state, one the engine
      * names (`engine_reader`) or one the context shows, keeps the per-step download. Prints the
      * path taken; a no-op without a marcher. Defined in dw/DwDeviceBinding.cpp, as the members
      * below.
@@ -459,7 +459,18 @@ public:
 
     /// Reduced path: update the step's per-element statistics on the device (inside the reporting
     /// period, `update`). False off the path. @throws std::runtime_error
-    bool deviceStatistics(SimulationContext& ctx, double dt, double date, bool update);
+    bool deviceStatistics(double dt, double date, bool update);
+
+    /// Reduced path: half a step of the node routing totals on the device. False off the path.
+    /// @throws std::runtime_error When the marcher fails.
+    bool deviceRoutingTotals(double half_step);
+
+    /// Reduced path: the routing mass balance's node loop of the step just run, on the device;
+    /// its system sums (step::Sum order), or null off the path. @throws std::runtime_error
+    const double* deviceMassBalance(double dt);
+
+    /// The system sums of the step just run (deviceMassBalance), or null.
+    const double* deviceSums() const noexcept;
 
     /// Reduced path, at a report time: form the node and link results on the device and update
     /// the largest reported depths there; with `values`, download the results. False off the path.

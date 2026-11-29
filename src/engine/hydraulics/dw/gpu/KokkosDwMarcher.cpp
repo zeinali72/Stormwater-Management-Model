@@ -95,8 +95,8 @@ constexpr const char* kLabel = "omp";
 
 /// Which part of the block an array is in, in block order.
 enum class Group : std::uint8_t {
-    Sums,      ///< public state the system sums read: downloaded after every execute()
-    Public,    ///< the rest of the public state: downloaded after an execute() off the reduced path
+    Sums,      ///< public state the host's system sums read off the reduced path
+    Public,    ///< the rest of the public state: both downloaded after an execute() off it
     Old,       ///< the state at the step start: downloaded by sync()
     Stats,     ///< per-element statistics: uploaded with upload_all, downloaded by sync()
     Converged, ///< kDwPullConverged
@@ -227,6 +227,8 @@ public:
     DwCourantResult courantStep(const DwCourantStep& in) override;
     DwDeviceResult pull(const DwDevicePull& request) override;
     DwDeviceResult statistics(const DwDeviceStats& request) override;
+    DwDeviceResult totals(double half_step) override;
+    DwDeviceResult balance(const DwDeviceBalance& request) override;
     DwDeviceResult sync(const DwDeviceSync& request) override;
     DwDeviceResult output(const DwDeviceOutput& request) override;
     const char* label() const noexcept override { return kLabel; }
@@ -243,6 +245,8 @@ public:
     void startReduced(bool staged, bool old_lat, std::size_t deltas, double dt);
     int endReduced();
     void updateStatistics(double dt, double date);
+    void routingTotals(double half_step);
+    void systemSums(double dt, double* host);
     void results(const DwDeviceOutput& request);
     void scatter(std::size_t first, std::size_t count);
 
@@ -252,7 +256,6 @@ private:
     std::size_t stage(const step::Arrays& h, const step::Stats& stats, bool inputs, bool state,
                       bool reduced);
     void stageField(const Field& f, const void* host, const unsigned char* ref, bool net);
-    void upload(std::size_t bytes);
     void download(Group first, Group last);
     void toHost(Group first, Group last, const step::Arrays& h, const step::Stats& stats) const;
     void report() const;
@@ -274,6 +277,8 @@ private:
     Bytes stage_dev_; ///< the same, on the device
     std::vector<Delta> deltas_;
     Kokkos::View<float*, MemSpace> results_; ///< output()'s floats, on the device
+    Kokkos::View<double*, MemSpace> terms_;  ///< balance()'s terms, then every other tree level
+    Kokkos::View<double*, MemSpace> level_;  ///< the tree's first level, then every other one
 
     long steps_ = 0;
     long reduced_steps_ = 0; ///< execute() calls on the reduced path
@@ -341,7 +346,8 @@ void KokkosDwMarcher::bind(const DwDeviceNetwork& network) {
     add(field<&A::link_old_depth>(O, Sync::Rolled, nc));
     add(field<&A::link_old_volume>(O, Sync::Rolled, nc));
 
-    // Per-element statistics (SWMMEngine::updateStatistics), kept on the reduced path.
+    // Per-element statistics (SWMMEngine::updateStatistics), node totals and outfall exports,
+    // kept on the reduced path.
     using T8 = step::Stats;
     add(stat<&T8::node_sum_depth>(nn));
     add(stat<&T8::node_max_depth>(nn));
@@ -359,6 +365,10 @@ void KokkosDwMarcher::bind(const DwDeviceNetwork& network) {
     add(stat<&T8::node_outfall_max_flow>(nn));
     add(stat<&T8::node_outfall_periods>(nn));
     add(stat<&T8::node_max_rpt_depth>(nn));
+    add(stat<&T8::node_total_inflow_vol>(nn));
+    add(stat<&T8::node_total_outflow_vol>(nn));
+    add(stat<&T8::outfall_water_m3>(nn));
+    add(stat<&T8::outfall_reverse_m3>(nn));
     add(stat<&T8::link_max_flow>(nc));
     add(stat<&T8::link_max_flow_date>(nc));
     add(stat<&T8::link_vol_flow>(nc));
@@ -638,19 +648,6 @@ std::size_t KokkosDwMarcher::stage(const step::Arrays& h, const step::Stats& sta
     return deltas_.size();
 }
 
-void KokkosDwMarcher::upload(std::size_t bytes) {
-    if (stage_.extent(0) < bytes) {
-        const std::size_t cap = bytes + bytes / 2;
-        stage_ =
-            Pinned(Kokkos::view_alloc(std::string("dw_stage"), Kokkos::WithoutInitializing), cap);
-        stage_dev_ = Bytes(
-            Kokkos::view_alloc(std::string("dw_stage_dev"), Kokkos::WithoutInitializing), cap);
-    }
-    std::memcpy(stage_.data(), deltas_.data(), bytes);
-    Kokkos::deep_copy(DevBytes(stage_dev_.data(), bytes), PinnedBytes(stage_.data(), bytes));
-    uploaded_ += static_cast<long>(deltas_.size());
-}
-
 void KokkosDwMarcher::startStep(bool derive, std::size_t deltas) {
     const step::Arrays D = d_;
     // DWSolver::execute's step start (area_old, bypassed) and, after the first call, the old
@@ -758,6 +755,63 @@ void KokkosDwMarcher::updateStatistics(double dt, double date) {
     Kokkos::parallel_for(
         "dw_conduit_statistics", Range(0, D.n_conduits),
         KOKKOS_LAMBDA(const int c) { step::conduitStatistics(D, S, c, dt, date); });
+}
+
+void KokkosDwMarcher::routingTotals(double half_step) {
+    const step::Arrays D = d_;
+    const step::Stats S = ds_;
+    Kokkos::parallel_for(
+        "dw_routing_totals", Range(0, D.n_nodes),
+        KOKKOS_LAMBDA(const int i) { step::nodeRoutingTotals(D, S, i, half_step); });
+}
+
+void KokkosDwMarcher::systemSums(double dt, double* host) {
+    const step::Arrays D = d_;
+    const step::Stats S = ds_;
+    const int nn = D.n_nodes;
+    const int n = nn + D.n_conduits;
+    const auto rows = static_cast<std::size_t>(step::kSums);
+    const auto width = static_cast<std::size_t>(n);
+    const std::size_t blocks = (width + step::kSumFanIn - 1) / step::kSumFanIn;
+    if (terms_.extent(0) < rows * width)
+        terms_ = Kokkos::View<double*, MemSpace>(
+            Kokkos::view_alloc(std::string("dw_sum_terms"), Kokkos::WithoutInitializing),
+            rows * width);
+    if (level_.extent(0) < rows * blocks)
+        level_ = Kokkos::View<double*, MemSpace>(
+            Kokkos::view_alloc(std::string("dw_sum_level"), Kokkos::WithoutInitializing),
+            rows * blocks);
+    // SWMMEngine::updateRoutingMassBalance's node loop and every node's and conduit's terms.
+    double* const t = terms_.data();
+    Kokkos::parallel_for(
+        "dw_sum_terms", Range(0, n), KOKKOS_LAMBDA(const int k) {
+            if (k < nn)
+                step::nodeSumTerms(D, S, k, dt, t, n);
+            else
+                step::conduitSumTerms(D, k - nn, t, n);
+        });
+    // The fixed tree (step::treeBlock), level by level, between the two buffers.
+    const double* in = t;
+    double* out = level_.data();
+    double* spare = t;
+    int m = n;
+    while (m > 1) {
+        const int next = (m + step::kSumFanIn - 1) / step::kSumFanIn;
+        const double* const src = in;
+        double* const dst = out;
+        const int below = m;
+        Kokkos::parallel_for(
+            "dw_sum_tree", Range(0, step::kSums * next), KOKKOS_LAMBDA(const int k) {
+                const int row = k / next;
+                dst[k] = step::treeBlock(src + row * below, below, k - row * next);
+            });
+        in = dst;
+        out = spare;
+        spare = dst;
+        m = next;
+    }
+    Kokkos::deep_copy(Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(host, rows),
+                      Kokkos::View<const double*, MemSpace, Kokkos::MemoryUnmanaged>(in, rows));
 }
 
 void KokkosDwMarcher::results(const DwDeviceOutput& request) {
@@ -923,14 +977,15 @@ DwDeviceResult KokkosDwMarcher::execute(const DwDeviceStep& step) {
             }
         }
 
-        // The public state (on the reduced path the part the system sums read), and the
-        // convergence flags the host counts when the step did not converge.
+        // The public state off the reduced path, and the convergence flags the host counts when
+        // the step did not converge.
         const step::Stats none{};
-        const Group last = step.reduced ? Group::Sums : Group::Public;
-        if (step.reduced)
+        if (step.reduced) {
             r.diverged = endReduced();
-        download(Group::Sums, last);
-        toHost(Group::Sums, last, h, none);
+        } else {
+            download(Group::Sums, Group::Public);
+            toHost(Group::Sums, Group::Public, h, none);
+        }
         if (!converged) {
             download(Group::Converged, Group::Converged);
             toHost(Group::Converged, Group::Converged, h, none);
@@ -956,18 +1011,7 @@ DwDeviceResult KokkosDwMarcher::execute(const DwDeviceStep& step) {
 DwDeviceResult KokkosDwMarcher::statistics(const DwDeviceStats& request) {
     DwDeviceResult r;
     try {
-        // The host's routing mass balance may have rewritten an outfall's inflow
-        // (removeSystemOutflows): those rows go up first, as the CPU statistics read them.
-        deltas_.clear();
-        const step::Stats none{};
-        const Field& f = fields_[inflow_];
-        Field rows = f;
-        rows.sync = Sync::Outfalls;
-        stageField(rows, f.host(request.host, none), mirror_.data() + f.offset, false);
-        if (!deltas_.empty()) {
-            upload(deltas_.size() * sizeof(Delta));
-            scatter(0, deltas_.size());
-        }
+        // balance() has rewritten a backflowing outfall's inflow, as the CPU statistics read it.
         if (request.update)
             updateStatistics(request.dt, request.date);
     } catch (const std::exception& e) {
@@ -976,6 +1020,40 @@ DwDeviceResult KokkosDwMarcher::statistics(const DwDeviceStats& request) {
         r.error = error_.c_str();
     } catch (...) {
         error_ = "unknown failure in the device statistics";
+        r.ok = false;
+        r.error = error_.c_str();
+    }
+    return r;
+}
+
+DwDeviceResult KokkosDwMarcher::totals(double half_step) {
+    DwDeviceResult r;
+    try {
+        routingTotals(half_step);
+    } catch (const std::exception& e) {
+        error_ = e.what();
+        r.ok = false;
+        r.error = error_.c_str();
+    } catch (...) {
+        error_ = "unknown failure in the device routing totals";
+        r.ok = false;
+        r.error = error_.c_str();
+    }
+    return r;
+}
+
+DwDeviceResult KokkosDwMarcher::balance(const DwDeviceBalance& request) {
+    DwDeviceResult r;
+    try {
+        if (request.sums == nullptr)
+            throw std::invalid_argument("dynamic wave device: no buffer for the system sums");
+        systemSums(request.dt, request.sums);
+    } catch (const std::exception& e) {
+        error_ = e.what();
+        r.ok = false;
+        r.error = error_.c_str();
+    } catch (...) {
+        error_ = "unknown failure in the device system sums";
         r.ok = false;
         r.error = error_.c_str();
     }

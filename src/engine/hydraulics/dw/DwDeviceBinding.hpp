@@ -35,6 +35,8 @@
 #include <memory>
 #include <vector>
 
+#include "DwStepArrays.hpp"
+
 namespace openswmm::dynwave {
 
 class IDwDeviceMarcher;
@@ -55,7 +57,7 @@ struct DwDeviceLink {
     /// reduced path the public arrays are current on the host after every device call.
     unsigned host_groups = 0;
     /// The reduced path (DWSolver::chooseReducedPath): the host's step passes over the routing
-    /// state run on the device, and only the arrays the system sums read come back each step.
+    /// state, and its system sums, run on the device; only the sums come back each step.
     bool reduced = false;
     /// Reduced path: the device holds public arrays, old values and statistics newer than the
     /// host's; DWSolver::syncHost brings them back.
@@ -67,6 +69,10 @@ struct DwDeviceLink {
     int diverged = 0;
     /// Reduced path: the last report time's results (DWSolver::deviceOutput).
     std::vector<float> output;
+    /// Reduced path: the system sums of the last step (DWSolver::deviceMassBalance), in
+    /// step::Sum order, and whether they belong to the step just run.
+    double sums[step::kSums] = {};
+    bool sums_fresh = false;
 
     DwDeviceLink() = default;
     DwDeviceLink(const DwDeviceLink& other);

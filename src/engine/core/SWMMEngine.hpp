@@ -1809,7 +1809,7 @@ private:
      *
      * @param[in] half_step Nonnegative duration in seconds, normally half the routing timestep.
      */
-    void accumulateNodeRoutingTotals(double half_step) noexcept;
+    void accumulateNodeRoutingTotals(double half_step);
 
     /// True when the last stepRouting() skipped routing as steady state.
     bool last_step_steady_ = false;
@@ -1824,7 +1824,7 @@ private:
      *
      * @param dt_routing  Routing timestep (seconds).
      */
-    void updateRoutingMassBalance(double dt_routing) noexcept;
+    void updateRoutingMassBalance(double dt_routing);
 
     /**
      * @brief Compute final storage volumes for runoff and routing mass balance.

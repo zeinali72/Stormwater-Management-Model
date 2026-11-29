@@ -31,7 +31,8 @@
  *          the node stages (initNodeStates, gatherConduitNodeFlows, updateNodeDepthsTeam,
  *          findBypassedLinks), the outfall boundaries (outfall::setAllOutfallDepths) and the
  *          Courant step (DWSolver::getRoutingStep) read and write. Stats holds the per-element
- *          statistics SWMMEngine::updateStatistics accumulates.
+ *          statistics SWMMEngine::updateStatistics accumulates, and the node totals and outfall
+ *          exports of SWMMEngine::accumulateNodeRoutingTotals and updateRoutingMassBalance.
  *
  * @see DwKernels.hpp
  * @ingroup engine_hydraulics
@@ -51,6 +52,21 @@ namespace openswmm::dynwave::step {
 inline constexpr int kSurchargeExtran = 0;
 /// SURCHARGE_METHOD SLOT, numbered as dynwave::SurchargeMethod::SLOT.
 inline constexpr int kSurchargeSlot = 1;
+
+/// The system sums of one routing step the device forms (step::nodeSumTerms,
+/// step::conduitSumTerms, step::treeBlock), in this order.
+enum Sum : int {
+    kSumOutflow = 0,    ///< outfall discharge, cfs (MassBalance::step_outflow)
+    kSumOutflowVolume,  ///< the same times the step, ft3 (MassBalance::routing_outflow)
+    kSumBackflow,       ///< water outfalls feed back, cfs (MassBalance::step_ext_inflow)
+    kSumBackflowVolume, ///< the same times the step, ft3 (MassBalance::routing_external)
+    kSumFlooding,       ///< flooding overflow, cfs (MassBalance::step_flooding)
+    kSumFloodingVolume, ///< the same times the step, ft3 (MassBalance::routing_flooding)
+    kSumLosses,         ///< node loss rates, cfs (the step's flow error)
+    kSumOutfallFlow,    ///< outfall inflow after the backflow rewrite, cfs (legacy SysOutfallFlow)
+    kSumStorage,        ///< reported node volume, then conduit volume, ft3 (routing final storage)
+    kSums
+};
 
 /// FREE outfall, numbered as OutfallType::FREE.
 inline constexpr int kOutfallFree = 0;
@@ -259,6 +275,10 @@ struct Stats {
     double* node_outfall_max_flow = nullptr;  ///< NodeData::stat_outfall_max_flow, cfs
     long* node_outfall_periods = nullptr;     ///< NodeData::stat_outfall_periods
     double* node_max_rpt_depth = nullptr;     ///< NodeData::stat_max_rpt_depth, display units
+    double* node_total_inflow_vol = nullptr;  ///< NodeData::stat_total_inflow_vol, ft3
+    double* node_total_outflow_vol = nullptr; ///< NodeData::stat_total_outflow_vol, ft3
+    double* outfall_water_m3 = nullptr;       ///< OutfallExports::water_m3, per node, m3
+    double* outfall_reverse_m3 = nullptr;     ///< OutfallExports::reverse_m3, per node, m3
 
     // ---- conduits ---------------------------------------------------------
     double* link_max_flow = nullptr;              ///< LinkData::stat_max_flow, cfs

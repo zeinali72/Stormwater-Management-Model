@@ -30,7 +30,8 @@
  *          reduced path, on which the step's host passes over the routing state run on the
  *          device; syncHost() and leaveReducedPath() bring that state back to the host,
  *          deviceStatistics() keeps the per-element statistics on the device, and
- *          deviceOutput() forms the report-time results there.
+ *          deviceOutput() forms the report-time results there, deviceRoutingTotals() and
+ *          deviceMassBalance() the node totals and the system sums.
  *
  * @see DwDeviceMarcher.hpp, ../DynamicWave.hpp
  * @ingroup engine_hydraulics
@@ -310,6 +311,10 @@ step::Stats DWSolver::statArrays(SimulationContext& ctx) {
     S.node_outfall_max_flow = nd.stat_outfall_max_flow.data();
     S.node_outfall_periods = nd.stat_outfall_periods.data();
     S.node_max_rpt_depth = nd.stat_max_rpt_depth.data();
+    S.node_total_inflow_vol = nd.stat_total_inflow_vol.data();
+    S.node_total_outflow_vol = nd.stat_total_outflow_vol.data();
+    S.outfall_water_m3 = ctx.outfall_exports.water_m3.data();
+    S.outfall_reverse_m3 = ctx.outfall_exports.reverse_m3.data();
     S.link_max_flow = lk.stat_max_flow.data();
     S.link_max_flow_date = lk.stat_max_flow_date.data();
     S.link_vol_flow = lk.stat_vol_flow.data();
@@ -480,6 +485,7 @@ int DWSolver::executeOnDevice(SimulationContext& ctx, double dt, bool& converged
         device_.host_stale = true;
         device_.host_written = false;
         device_.diverged = r.diverged;
+        device_.sums_fresh = false;
     }
     converged = r.converged;
     return r.iterations;
@@ -521,6 +527,10 @@ static std::string reducedPathRefusal(const SimulationContext& ctx) {
         return "water quality";
     if (!ctx.files.outflows_path.empty())
         return "SAVE OUTFLOWS";
+    // The next runoff step reads what the routing mass balance gives a subcatchment.
+    const auto& route_to = ctx.node_subtypes.outfalls.route_to;
+    if (std::any_of(route_to.begin(), route_to.end(), [](int sc) { return sc >= 0; }))
+        return "an outfall routed to a subcatchment";
     const auto& aq = ctx.subcatches.gw_aquifer;
     if (std::any_of(aq.begin(), aq.end(), [](int a) { return a >= 0; }))
         return "groundwater";
@@ -571,6 +581,7 @@ void DWSolver::leaveReducedPath(SimulationContext& ctx) {
     // The mirror now holds what the host holds; every later step compares and downloads it all.
     device_.reduced = false;
     device_.host_written = false;
+    device_.sums_fresh = false;
 }
 
 void DWSolver::beforeDeviceStep(SimulationContext& ctx, const char* engine_reader) {
@@ -645,19 +656,50 @@ void DWSolver::fillDeviceOutput(NodeSnapshot& nodes, LinkSnapshot& links) const 
     }
 }
 
-bool DWSolver::deviceStatistics(SimulationContext& ctx, double dt, double date, bool update) {
+bool DWSolver::deviceStatistics(double dt, double date, bool update) {
     if (!device_.marcher || !device_.reduced)
         return false;
     DwDeviceStats request;
     request.dt = dt;
     request.date = date;
     request.update = update;
-    request.host = deviceArrays(ctx);
     const DwDeviceResult r = device_.marcher->statistics(request);
     if (!r.ok)
         throw std::runtime_error(std::string("dynamic wave device statistics failed: ") +
                                  (r.error ? r.error : "unknown error"));
     return true;
+}
+
+bool DWSolver::deviceRoutingTotals(double half_step) {
+    // Before the first device step (or after invalidateDevice) the host holds the latest state:
+    // it adds the half step itself, and the first step uploads its totals.
+    if (!device_.marcher || !device_.reduced || !device_.current)
+        return false;
+    const DwDeviceResult r = device_.marcher->totals(half_step);
+    if (!r.ok)
+        throw std::runtime_error(std::string("dynamic wave device routing totals failed: ") +
+                                 (r.error ? r.error : "unknown error"));
+    device_.host_stale = true;
+    return true;
+}
+
+const double* DWSolver::deviceMassBalance(double dt) {
+    if (!device_.marcher || !device_.reduced)
+        return nullptr;
+    DwDeviceBalance request;
+    request.dt = dt;
+    request.sums = device_.sums;
+    const DwDeviceResult r = device_.marcher->balance(request);
+    if (!r.ok)
+        throw std::runtime_error(std::string("dynamic wave device system sums failed: ") +
+                                 (r.error ? r.error : "unknown error"));
+    device_.host_stale = true;
+    device_.sums_fresh = true;
+    return device_.sums;
+}
+
+const double* DWSolver::deviceSums() const noexcept {
+    return device_.marcher && device_.reduced && device_.sums_fresh ? device_.sums : nullptr;
 }
 
 } // namespace dynwave

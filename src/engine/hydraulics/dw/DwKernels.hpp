@@ -27,8 +27,10 @@
  *          boundaries, the Courant step of DWSolver::getRoutingStep, the host passes around the
  *          loop that a device step takes over (the node state at the step start, the outfall
  *          overflow, the node heads, the divergence guard), the per-element statistics of
- *          SWMMEngine::updateStatistics and the report-time results of
- *          SWMMEngine::postOutputSnapshot.
+ *          SWMMEngine::updateStatistics, the report-time results of
+ *          SWMMEngine::postOutputSnapshot, and the node totals and system sums of
+ *          SWMMEngine::accumulateNodeRoutingTotals, updateRoutingMassBalance and
+ *          computeFinalStorage.
  *
  *          Each function keeps the floating-point expressions of the code it mirrors, in the same
  *          order, so the two give the same bits; the mirrored code is named in each comment, with
@@ -62,6 +64,7 @@
 #include <cstdint>
 
 #include "../../core/Constants.hpp"
+#include "../../core/UnitConversion.hpp"
 #include "../XSectBatch.hpp"
 #include "../XSectKernels.hpp"
 #include "../xsect_tables.hpp"
@@ -2401,6 +2404,140 @@ OPENSWMM_KERNEL_FN void conduitOutput(const Arrays& A, int c, double f, double l
     out[2 * n + c] = static_cast<float>(veloc * dir * length);
     out[3 * n + c] = static_cast<float>(v * volume);
     out[4 * n + c] = static_cast<float>(cap);
+}
+
+// ===========================================================================
+// Node totals and system sums (SWMMEngine::accumulateNodeRoutingTotals,
+// updateRoutingMassBalance, computeFinalStorage, updateStatistics)
+// ===========================================================================
+
+/**
+ * @brief One node of SWMMEngine::accumulateNodeRoutingTotals (SWMMEngine.cpp:6134) under DYNWAVE
+ *        for an in-scope node: half a step of its inflow and outflow volumes.
+ *
+ * An outfall, or a node with no links (there is no storage unit in scope), passes its inflow
+ * straight out; any other node books its outflow, and its overflow while its volume is at or
+ * below its full volume.
+ *
+ * @param[in] A Step arrays.
+ * @param[in] S Statistics; node i's totals are updated.
+ * @param[in] i Node index in [0, n_nodes).
+ * @param[in] half_step Half the routing step, s.
+ */
+OPENSWMM_KERNEL_FN void nodeRoutingTotals(const Arrays& A, const Stats& S, int i,
+                                          double half_step) noexcept {
+    const double qin = A.node_inflow[i];
+    S.node_total_inflow_vol[i] += qin * half_step;
+    if (A.node_is_outfall[i] || A.node_degree[i] == 0) {
+        S.node_total_outflow_vol[i] += qin * half_step;
+    } else {
+        S.node_total_outflow_vol[i] += A.node_outflow[i] * half_step;
+        if (A.node_volume[i] <= A.node_full_volume[i])
+            S.node_total_outflow_vol[i] += A.node_overflow[i] * half_step;
+    }
+}
+
+/**
+ * @brief One node of SWMMEngine::updateRoutingMassBalance's node loop (SWMMEngine.cpp:6584) under
+ *        DYNWAVE for an in-scope node, and its terms of the system sums.
+ *
+ * An outfall's system flow is legacy node_getSystemOutflow's: its inflow when it has no outflow;
+ * minus its outflow when it has no inflow, which then becomes its inflow (the backflow rewrite);
+ * otherwise nothing. Discharge books outflow and the outfall's exported water, anything else the
+ * water fed back and its reverse export. A junction books its overflow as flooding while its
+ * volume is at or below rpt_full_volume. No surface outfall, no outfall routed to a subcatchment,
+ * no pollutant and no storage unit are in scope, so those branches are skipped, and DYNWAVE keeps
+ * an outfall's overflow and volume. The node's loss rate, its inflow after the rewrite at an
+ * outfall (updateStatistics' system outfall flow) and its reported volume plus held volume
+ * (computeFinalStorage) are terms too.
+ *
+ * @param[in] A Step arrays at the end of the step; an outfall's inflow may be rewritten.
+ * @param[in] S Statistics; an outfall's exports are updated.
+ * @param[in] i Node index in [0, n_nodes).
+ * @param[in] dt Routing step, s.
+ * @param[out] t kSums rows of `stride` terms; entry i of each row is written.
+ * @param[in] stride Row length: n_nodes + n_conduits.
+ */
+OPENSWMM_KERNEL_FN void nodeSumTerms(const Arrays& A, const Stats& S, int i, double dt, double* t,
+                                     int stride) noexcept {
+    double outflow = 0.0, outflow_volume = 0.0, backflow = 0.0, backflow_volume = 0.0;
+    double flooding = 0.0, flooding_volume = 0.0;
+    if (A.node_is_outfall[i]) {
+        const double q_in = A.node_inflow[i];
+        const double q_out = A.node_outflow[i];
+        double q_sys = 0.0;
+        if (q_out == 0.0) {
+            q_sys = q_in;
+        } else if (q_in == 0.0) {
+            q_sys = -q_out;
+            A.node_inflow[i] = std::fabs(q_sys);
+        }
+        if (q_sys > 0.0) {
+            const double volume = q_sys * dt * ucf::FT3_TO_M3_EXACT;
+            S.outfall_water_m3[i] += volume;
+            outflow_volume = q_sys * dt;
+            outflow = q_sys;
+        } else {
+            backflow_volume = -q_sys * dt;
+            S.outfall_reverse_m3[i] += -q_sys * dt * ucf::FT3_TO_M3_EXACT;
+            backflow = -q_sys;
+        }
+    } else if (A.node_overflow[i] > 0.0 && A.node_volume[i] <= A.node_rpt_full_volume[i]) {
+        flooding_volume = A.node_overflow[i] * dt;
+        flooding = A.node_overflow[i];
+    }
+    t[kSumOutflow * stride + i] = outflow;
+    t[kSumOutflowVolume * stride + i] = outflow_volume;
+    t[kSumBackflow * stride + i] = backflow;
+    t[kSumBackflowVolume * stride + i] = backflow_volume;
+    t[kSumFlooding * stride + i] = flooding;
+    t[kSumFloodingVolume * stride + i] = flooding_volume;
+    t[kSumLosses * stride + i] = A.node_losses[i];
+    t[kSumOutfallFlow * stride + i] = A.node_is_outfall[i] ? A.node_inflow[i] : 0.0;
+    t[kSumStorage * stride + i] =
+        reportedVolume(A, i, A.node_depth[i], A.node_volume[i]) + A.node_held_volume[i];
+}
+
+/**
+ * @brief One conduit's terms of the system sums: its volume, which SWMMEngine::computeFinalStorage
+ *        (SWMMEngine.cpp:7035) adds after the nodes; zero in every other sum.
+ *
+ * @param[in] A Step arrays.
+ * @param[in] c Conduit index in [0, n_conduits); in scope, the link index.
+ * @param[out] t kSums rows of `stride` terms; entry n_nodes + c of each row is written.
+ * @param[in] stride Row length: n_nodes + n_conduits.
+ */
+OPENSWMM_KERNEL_FN void conduitSumTerms(const Arrays& A, int c, double* t, int stride) noexcept {
+    const int at = A.n_nodes + c;
+    for (int k = 0; k < kSums; ++k)
+        t[k * stride + at] = 0.0;
+    t[kSumStorage * stride + at] = A.link_volume[c];
+}
+
+/// Fan-in of the fixed tree the system sums are added in (treeBlock).
+inline constexpr int kSumFanIn = 32;
+
+/**
+ * @brief One block of the fixed tree the system sums are added in: entries [b kSumFanIn,
+ *        (b + 1) kSumFanIn) of x, added to 0.0 in index order.
+ *
+ * Each level of the tree adds blocks of kSumFanIn entries of the level below, until one entry is
+ * left. The tree depends on the number of terms only, not on the backend or the thread count, so
+ * a run repeats bit for bit. Up to kSumFanIn terms it is the serial sum the CPU forms; beyond,
+ * the sum differs from the CPU's in the last bits.
+ *
+ * @param[in] x The level's entries.
+ * @param[in] n Entries in the level.
+ * @param[in] b Block index in [0, ceil(n / kSumFanIn)).
+ * @return The block's sum.
+ */
+OPENSWMM_KERNEL_FN double treeBlock(const double* x, int n, int b) noexcept {
+    const int first = b * kSumFanIn;
+    const int last = (n - first < kSumFanIn) ? n : first + kSumFanIn;
+    double sum = 0.0;
+    for (int j = first; j < last; ++j)
+        sum += x[j];
+    return sum;
 }
 
 } // namespace openswmm::dynwave::step

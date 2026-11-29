@@ -107,7 +107,10 @@ extern "C" {
  * the bump keeps a core from attaching a marcher built against other headers. */
 /* v18: IDwDeviceMarcher adds statistics, sync and output, and its step records carry the reduced
  * path fields (vtable and layout change). Rebuild GPU plugins. */
-#define OPENSWMM_GPU_ABI_VERSION 18
+/* v19: IDwDeviceMarcher adds the routing totals and the system sums (totals, balance), and its
+ * statistics record carries the node totals and outfall exports (vtable and layout change).
+ * Rebuild GPU plugins. */
+#define OPENSWMM_GPU_ABI_VERSION 19
 
 /**
  * @name Surface solver capabilities (OpenSwmmGpuProbe::capabilities)

@@ -6172,9 +6172,11 @@ static int perObjectThreads(const SimulationContext& ctx, int n) noexcept {
     return threadinfo::perObjectThreads(ctx.options.num_threads, n);
 }
 
-void SWMMEngine::accumulateNodeRoutingTotals(double half_step) noexcept {
+void SWMMEngine::accumulateNodeRoutingTotals(double half_step) {
     // legacy massbal_updateRoutingTotals (massbal.c:581-595). An outfall, or a
     // non-storage node with no links, passes its inflow straight out.
+    if (router_.dwSolver().deviceRoutingTotals(half_step)) // dynamic wave reduced path
+        return;
     const int n_nodes = ctx_.n_nodes();
     [[maybe_unused]] const int threads = perObjectThreads(ctx_, n_nodes);
 #if defined(SWMM_USE_OPENMP)
@@ -6216,19 +6218,19 @@ void SWMMEngine::updateStatistics(double dt_routing) {
     // ...and only once the reporting period has begun (stats.c:445).
     const bool in_report = stat_date >= ctx_.options.report_start;
     if (router_.dwSolver().reducedPath()) {
-        // The device keeps the per-element statistics. It takes the outfall inflows
-        // removeSystemOutflows rewrote on the host every step: the next step rolls them.
-        router_.dwSolver().deviceStatistics(ctx_, dt_routing, stat_date, in_report);
+        // The device keeps the per-element statistics; the outfall inflows it reads were
+        // rewritten there by the routing mass balance (DWSolver::deviceMassBalance).
+        router_.dwSolver().deviceStatistics(dt_routing, stat_date, in_report);
         if (!in_report)
             return;
         ++ctx_.routing_stats.report_steps;
         ctx_.routing_stats.report_time += dt_routing;
-        double sys_outfall_flow = 0.0;
-        for (int j = 0; j < ctx_.n_nodes(); ++j)
-            if (ctx_.nodes.type[static_cast<std::size_t>(j)] == NodeType::OUTFALL)
-                sys_outfall_flow += ctx_.nodes.inflow[static_cast<std::size_t>(j)];
+        // The system outfall flow is one of the step's device sums (updateRoutingMassBalance).
+        const double* sums = router_.dwSolver().deviceSums();
+        if (!sums)
+            throw std::logic_error("dynamic wave device: no system sums for this step");
         ctx_.routing_stats.max_outfall_flow =
-            std::max(ctx_.routing_stats.max_outfall_flow, sys_outfall_flow);
+            std::max(ctx_.routing_stats.max_outfall_flow, sums[dynwave::step::kSumOutfallFlow]);
         return;
     }
     if (!in_report)
@@ -6591,7 +6593,7 @@ static double effectiveUserLatFlow(const SimulationContext& ctx, std::size_t uj)
  *          routing mass balance.
  *
  */
-void SWMMEngine::updateRoutingMassBalance(double dt_routing) noexcept {
+void SWMMEngine::updateRoutingMassBalance(double dt_routing) {
     // B7. Mass balance update (P8-G12: routing totals)
     //     Accumulate ALL flow paths matching legacy massbal_updateRoutingTotals
     ctx_.mass_balance.step_flooding = 0.0;
@@ -6643,7 +6645,21 @@ void SWMMEngine::updateRoutingMassBalance(double dt_routing) noexcept {
     const int np = ctx_.n_pollutants();
 
     perf::ProcessTimer t_nodes(perf::ProcessPhase::step_massbal_nodes);
-    for (int j = 0; j < ctx_.n_nodes(); ++j) {
+    // The dynamic wave reduced path runs the node loop below on the device
+    // (dynwave::step::nodeSumTerms); its sums come back in a fixed tree order.
+    const double* device_sums = router_.dwSolver().deviceMassBalance(dt_routing);
+    if (device_sums) {
+        namespace sum = dynwave::step;
+        auto& mbd = ctx_.mass_balance;
+        mbd.routing_outflow += device_sums[sum::kSumOutflowVolume];
+        mbd.step_outflow += device_sums[sum::kSumOutflow];
+        mbd.routing_external += device_sums[sum::kSumBackflowVolume];
+        mbd.step_ext_inflow += device_sums[sum::kSumBackflow];
+        mbd.routing_flooding += device_sums[sum::kSumFloodingVolume];
+        mbd.step_flooding += device_sums[sum::kSumFlooding];
+        step_loss_rate += device_sums[sum::kSumLosses];
+    }
+    for (int j = 0; j < (device_sums ? 0 : ctx_.n_nodes()); ++j) {
         auto uj = static_cast<std::size_t>(j);
         const NodeType nt = ctx_.nodes.type[uj];
         double quality_outflow = 0.0;
@@ -7083,18 +7099,21 @@ void SWMMEngine::computeFinalStorage() noexcept {
     //     legacy node_getVolume) so the continuity error matches legacy rather
     //     than crediting the MIN_SURFAREA junction-state volume as storage.
     // Each node's reported volume in parallel when the count warrants it, the
-    // sum in node order (Track 1A, as above).
-    const int n_nodes = ctx_.n_nodes();
+    // sum in node order (Track 1A, as above). The dynamic wave reduced path
+    // formed the sum on the device (dynwave::step::kSumStorage).
+    const double* device_sums = router_.dwSolver().deviceSums();
+    const int n_nodes = device_sums ? 0 : ctx_.n_nodes();
     [[maybe_unused]] const int node_threads = perObjectThreads(ctx_, n_nodes);
 #if defined(SWMM_USE_OPENMP)
 #pragma omp parallel for schedule(static) num_threads(node_threads) if (node_threads > 1)
 #endif
     for (int j = 0; j < n_nodes; ++j)
         final_store_terms_[static_cast<std::size_t>(j)] = reportedNodeVolume(j);
-    ctx_.mass_balance.routing_final_storage = 0.0;
+    ctx_.mass_balance.routing_final_storage =
+        device_sums ? device_sums[dynwave::step::kSumStorage] : 0.0;
     for (int j = 0; j < n_nodes; ++j)
         ctx_.mass_balance.routing_final_storage += final_store_terms_[static_cast<std::size_t>(j)];
-    for (int j = 0; j < ctx_.n_links(); ++j) {
+    for (int j = 0; j < (device_sums ? 0 : ctx_.n_links()); ++j) {
         auto uj = static_cast<std::size_t>(j);
         ctx_.mass_balance.routing_final_storage += ctx_.links.volume[uj];
     }

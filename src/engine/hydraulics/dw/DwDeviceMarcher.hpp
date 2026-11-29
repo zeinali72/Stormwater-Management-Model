@@ -38,8 +38,11 @@
  *          (DwDeviceStep::reduced): the device also rolls the state at the step start, sets the
  *          outfall rows the host would set and recomputes the node heads, keeps the per-element
  *          statistics (statistics()), forms the report-time results as float (output()), and
- *          execute() downloads only the arrays the host's system sums read. Every other host
- *          reader asks sync() for the rest first.
+ *          execute() downloads nothing but the divergence count. The node totals (totals()) and
+ *          the system sums of the routing mass balance, the final storage and the system outfall
+ *          flow (balance()) are formed on the device too, the sums in a fixed tree order, and
+ *          only those few numbers come back. Every other host reader asks sync() for the state
+ *          first.
  *
  *          The marcher lives in the GPU plugin (src/engine/hydraulics/dw/gpu), so this header
  *          carries no Kokkos and no engine types: plain structs of raw pointers (DwStepArrays.hpp)
@@ -95,10 +98,9 @@ struct DwDeviceStep {
     /// The reduced path: the host has not rolled the state, set the outfall rows or the heads.
     /// The device rolls the old values (NodeData and LinkData save_hyd_state; the old lateral
     /// inflows from its own copy), applies the outfall overflow of Router::initNodeFlows and the
-    /// depths of outfall::setAllOutfallDepths, runs the loop, recomputes every head
-    /// (Router::updateLinkStates) and downloads only what the host's system sums read: the node
-    /// depth, volume, held volume, inflow, outflow and overflow and the link volume. The other
-    /// public arrays, the old values and the statistics stay on the device until sync().
+    /// depths of outfall::setAllOutfallDepths, runs the loop and recomputes every head
+    /// (Router::updateLinkStates). The public arrays, the old values and the statistics stay on
+    /// the device until sync().
     bool reduced = false;
 
     /// Reduced path only: the host's state arrays were brought up to date (sync()) and may have
@@ -116,11 +118,14 @@ struct DwDeviceStats {
     double dt = 0.0;     ///< routing step, s
     double date = 0.0;   ///< the step's end date the maxima are stamped with
     bool update = false; ///< the step is inside the reporting period: update the statistics
+};
 
-    /// The host's arrays (DWSolver::deviceArrays). Before the update, the outfall rows of the
-    /// node inflow are compared with the device's and the changes uploaded: the host's routing
-    /// mass balance (removeSystemOutflows) rewrites a backflowing outfall's inflow.
-    step::Arrays host{};
+/// One balance(): the node loop of SWMMEngine::updateRoutingMassBalance on the device, for the
+/// step just run, and the system sums. A backflowing outfall's inflow is rewritten there, as on
+/// the host, and the outfall exports accumulate there.
+struct DwDeviceBalance {
+    double dt = 0.0;        ///< routing step, s
+    double* sums = nullptr; ///< host buffer of step::kSums doubles to fill, in step::Sum order
 };
 
 /// One sync(): bring every public array, the old values and the statistics to the host.
@@ -221,6 +226,14 @@ public:
 
     /// Reduced path: update the per-element statistics of the step just run on the device.
     virtual DwDeviceResult statistics(const DwDeviceStats& request) = 0;
+
+    /// Reduced path: half a step of every node's inflow and outflow volume
+    /// (SWMMEngine::accumulateNodeRoutingTotals), on the device.
+    virtual DwDeviceResult totals(double half_step) = 0;
+
+    /// Reduced path: the routing mass balance's node terms of the step just run, and the system
+    /// sums, formed on the device; only the sums come back.
+    virtual DwDeviceResult balance(const DwDeviceBalance& request) = 0;
 
     /// Reduced path: copy every public array, the old values and the statistics to the host.
     /// The device keeps its copy.
