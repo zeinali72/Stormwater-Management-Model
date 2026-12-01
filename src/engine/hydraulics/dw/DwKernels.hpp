@@ -2321,7 +2321,7 @@ OPENSWMM_KERNEL_FN void conduitStatistics(const Arrays& A, const Stats& S, int c
 
     const double dq = A.link_flow[c] - A.conduit_old_flow[c];
     const int old_sign = S.link_flow_turn_sign[c];
-    const int new_sign = (dq > 0.0) ? 1 : ((dq < 0.0) ? -1 : 0);
+    const int new_sign = (dq < 0.0) ? -1 : 1; // legacy SGN: +1 for a zero change
     S.link_flow_turn_sign[c] = new_sign;
     if (std::fabs(dq) > 0.001 && old_sign * new_sign < 0)
         ++S.link_flow_turns[c];
