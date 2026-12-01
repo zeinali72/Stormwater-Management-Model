@@ -1022,6 +1022,32 @@ OPENSWMM_KERNEL_FN void slotWidthOverride(const Arrays& A, int c) noexcept {
         A.width_mid[c] = ws;
 }
 
+OPENSWMM_KERNEL_FN double slotArea(double y, double y_full, double w_max) noexcept;
+
+/**
+ * @brief DynamicWave.cpp slotStepWidth: the top width a SLOT conduit end gives node continuity
+ *        over a routing step, the secant of the booked area once the step touches the slot.
+ *
+ * @param[in] T Shared tables.
+ * @param[in] xs In-scope (closed) section.
+ * @param[in] y Depth at the current iterate, ft.
+ * @param[in] y_old Depth at the start of the routing step, ft.
+ * @param[in] w_point Width at y, returned when the step stays at or below the crown or moves no
+ *     more than FUDGE.
+ * @return Top width, ft.
+ */
+OPENSWMM_KERNEL_FN double slotStepWidth(const Tables& T, const Section& xs, double y, double y_old,
+                                        double w_point) noexcept {
+    const double y_full = xs.y_full;
+    if (maxOf(y, y_old) <= y_full || std::fabs(y - y_old) <= constants::FUDGE)
+        return w_point;
+    const double a =
+        (y >= y_full) ? xs.a_full + slotArea(y, y_full, xs.w_max) : scalarAofY(T, xs, y);
+    const double a_old = (y_old >= y_full) ? xs.a_full + slotArea(y_old, y_full, xs.w_max)
+                                           : scalarAofY(T, xs, y_old);
+    return (a - a_old) / (y - y_old);
+}
+
 /**
  * @brief STEP C (DynamicWave.cpp:2208-2507): flow classification, end surface areas, and the
  *        depths, heads and midpoint width it patches for critical and dry ends.
@@ -1136,6 +1162,18 @@ OPENSWMM_KERNEL_FN void flowClassSurfArea(const Arrays& A, int c) noexcept {
         double w1 = A.width1[c];
         double wM = A.width_mid[c];
         double w2 = A.width2[c];
+        // Under SLOT each width is the secant of the booked area over the step once the step
+        // touches the slot; the step-start end depths take STEP A's clamps.
+        if (sm == kSurchargeSlot && !shapeIsOpen(shape)) {
+            const double z1 = inv1 + z1_off;
+            const double z2 = inv2 + z2_off;
+            const double y1_old = maxOf(maxOf(A.node_old_depth[n1] + inv1, z1) - z1, FUDGE);
+            const double y2_old = maxOf(maxOf(A.node_old_depth[n2] + inv2, z2) - z2, FUDGE);
+            const double yM_old = maxOf(0.5 * (y1_old + y2_old), FUDGE);
+            w1 = slotStepWidth(T, xs, y1, y1_old, w1);
+            w2 = slotStepWidth(T, xs, y2, y2_old, w2);
+            wM = slotStepWidth(T, xs, A.depth_mid[c], yM_old, wM);
+        }
         surfArea1 = (w1 + wM) * length / 4.0;
         surfArea2 = (wM + w2) * length / 4.0 * fasnh;
         break;
