@@ -1448,7 +1448,7 @@ connectivity — there is no user option:
 |---|---|---|---|
 | **Pass-through** | a *clean* junction of degree 2 with nothing injected at it | none | not a state at all: the two end cells present their centred states directly to each other |
 | **Solved algebraic** | every other storage-less junction with at least one conduit face and no pump, orifice, weir or outlet | none | root of the instantaneous flux balance (8-31) |
-| **Bucket** | storage units, junctions with no conduit face (a pump-only wet well), junctions at either end of a pump, orifice, weir or outlet, and junctions demoted by ponding | \f$A_{s}\f$ or a curve | integrated volume ledger, §8.6.5 step 5 |
+| **Bucket** | storage units, junctions with no conduit face (a pump-only wet well), junctions at either end of a pump, orifice, weir or outlet, a street inlet's street and capture nodes, and junctions demoted by ponding | \f$A_{s}\f$ or a curve | integrated volume ledger, §8.6.5 step 5 |
 
 *Clean* means every incident face is a plain conduit face — no culvert
 inlet, no flap gate. A culvert or gate law is head- and
@@ -1555,6 +1555,19 @@ this, because a manhole pour carries no directed momentum: the inflow is
 diverted into the two incident cells, half each, as a zero-momentum area
 source. A structure flow or an unbled carry does revoke it, since both
 need a head the fluxes can respond to.
+
+Pressurization alone does not. Between two cells of one section the
+splice carries the pipe's friction gradient straight across the
+junction, where a solved head costs about 0.2 \f$v^{2}/2g\f$ at each one:
+on a filled 1 m pipe of 25 conduits at 2.5 m/s that was 1.34 m of extra
+head over 400 m. The splice has no rim, though, and above the crown its
+cells store only the Preissmann slot, so the water an overloaded pipe
+cannot pass would stand as head instead of flooding. A pressurized
+junction therefore takes the solved path, flooding or ponding at its rim
+as the dynamic wave solver's junction does, once a cell beside it stands
+at the rim, or at once where its two conduits differ in section. In
+practice it keeps that path, since a solved node banks a small residual
+carry every substep.
 
 Where the two conduits of such a junction differ in section, the splice
 poses its one Riemann problem in a section-averaged geometry, and the
@@ -1671,6 +1684,27 @@ nodes fire at every one; a discharge held for the whole cycle overfills a
 stage keeps the value the cycle opened with, because it bounds faces
 whose booked flux has to describe one forcing. A bucket donor pays out
 only the water it holds, and the link reports the water actually moved.
+
+Street inlets (Chapter 7, §7.6) exchange water between a street node and
+a capture node by the same rules as under dynamic wave. A capture node
+has no rim under finite-volume routing either: it neither floods nor
+ponds, and once its head reaches the street the inlet passes water by
+the head difference between the two nodes, back onto the street when
+the sewer is higher (§7.6.6). That exchange is a held source of the
+same kind as a structure discharge, so both nodes keep the bucket
+ledger, and it is limited to the volume that brings the two heads level
+(§7.6.6), with each node's storage taken as its own area plus half the
+top width times length of each incident end cell. Under `SUBSTEP`
+coupling a submerged inlet's exchange is re-solved with the outfall
+stage, against the heads the solver has reached, and the new value
+holds for the rest of the routing step. On the street of the original
+report the upper sewer node then peaks at 5.34 ft, where the
+reporter's model of the same openings as side orifices peaks at
+5.10 ft under finite-volume routing. The exchange runs through the two
+nodes' lateral flows, which no face flux shows, so the quality transport
+that mixes over the water the solver accepted takes it as a transfer from
+the street node to the capture node (or back, for backflow), carrying the
+donor's mixture.
 
 Control *rules* are not re-evaluated at substep cadence; they run on the
 engine's own rule step, which is tuned for routing-step cadence. Only
@@ -2002,6 +2036,7 @@ file.
 | `FV_COMPACTION` | `YES` | Skip dry, inactive parts of the network. Results-transparent. |
 | `FV_LTS` | `YES` | Local time stepping (§8.5.6). `NO` forces one global substep size. |
 | `FV_LTS_MAX_TIERS` | 6 | Cap on the tier spread; 6 allows 64×. |
+| `FV_LTS_CROWN_TIER` | `YES` | `YES` or `NO`; read only under `FV_LTS`. A closed (not TPA-flagged) cell that crosses up into the slot steps at the base step \f$\Delta t_0\f$ for the next 8 re-tiers of local time stepping (§8.5.6). Each crossing overshoots the slot in proportion to the cell's step, and its free-surface tier would give it several times the base step; the cell that has just crossed is the one that rings across its crown. `NO` keeps the free-surface tier. A run in which no cell crosses up is bit-identical either way. |
 | `FV_CFL_CENSUS_INTERVAL` | 1 | Substeps between full Courant censuses. 1 recomputes every substep. |
 | `FV_BACKEND` | `AUTO` | `CPU`, `AUTO`, `OMP`, `CUDA`, `HIP` or `SYCL`. `CPU` and `AUTO` run the built-in solver; the others run the substep loop on a Kokkos plugin (§8.9.1). |
 | `FV_MIN_PARALLEL_CELLS` | 20000 | Reserved. `AUTO` does not select a plugin at any mesh size. |

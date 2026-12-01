@@ -238,6 +238,7 @@ struct SurfaceRouter2D::RestartState {
      * changed.
      */
     RestartState(const SurfaceRouter2D& r, const SimulationContext& c) {
+        r.ensureHostLedgers(ISurfaceSolver::kHostAll); // a device backend's arrays, pulled
 #define COPY(v) v = r.v;
         ROUTER_FIELDS(COPY)
 #undef COPY
@@ -319,6 +320,8 @@ struct SurfaceRouter2D::RestartState {
      * @param[in] r Stable prepared live router model supplying mesh/cadence/owner identity.
      * @param[in] c Exact attached prepared context supplying gage/native/outfall model and
      * initial storage.
+     * @param[in] material True also validates the joint material-transport state archived with
+     * the candidate; false checks the water state alone.
      * @throws std::runtime_error On shape, nonfinite/negative water, completed/report clock,
      * unsupported exchange, boundary slots, joint delivery/outfall feedback or pre-finalization
      * statistics mismatch.
@@ -493,6 +496,7 @@ struct SurfaceRouter2D::RestartState {
     r.v = std::move(v);
         ROUTER_FIELDS(MOVE)
 #undef MOVE
+        r.ledgersChangedOnHost(ISurfaceSolver::kLedgerAll);
         c.current_time = current_time;
         c.current_date = current_date;
         c.elapsed_ms = elapsed_ms;

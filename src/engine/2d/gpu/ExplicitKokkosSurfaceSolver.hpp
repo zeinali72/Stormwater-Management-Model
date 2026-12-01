@@ -183,6 +183,18 @@ public:
      * the next advance, matching ExplicitInertialSolver::pinExternalSourceCells.
      */
     void pinExternalSourceCells(const std::vector<int>& cells) override;
+    /// Plan S3: the router's ledgers stay on the device between folds (ISurfaceSolver).
+    void bindLedgers(const LedgerBindings& bindings) override;
+    bool foldLedgers(const LedgerFold& fold) override;
+    void ensureHost(unsigned fields) noexcept override;
+    void ledgersChangedOnHost(unsigned fields) noexcept override;
+    /// Plan S4: volume, head, depth, edge_flux and the momentum stay on the device between
+    /// publications; readers pull whole arrays (ensureHost) or the registered cells only.
+    void registerHostCells(const std::vector<int>& cells) override;
+    void ensureHostCells(unsigned fields) noexcept override;
+    /// Plan S5: the 30 s refresh on the device.
+    bool saveStateOnDevice() override;
+    bool refreshStatisticsOnDevice(double dt, double span) override;
     /**
      * @brief Write optional telemetry and retire the marcher activation flag.
      * @note If initialized, dumps performance counters and optionally overwrites the configured
@@ -449,6 +461,55 @@ private:
     /// cells whose host volume edits syncPinnedVolumes uploads as a list.
     std::vector<int> pin_cells_host_;
     std::vector<double> pin_vol_host_, pin_head_host_, pin_depth_host_;
+    /// Ledger residency (plan S3). The router's cumulative arrays are mirrored on the device and
+    /// pulled on demand (ensureHost); the applied ledgers above drain into them at each fold
+    /// instead of crossing to the host. The host's share of an applied ledger (the outfall edits
+    /// at pinned cells, or the whole state arrays after ensureHost or a restore) is uploaded at
+    /// the fold and added as the host's own `state[i] += device[i]` added it.
+    LedgerBindings ledgers_;
+    DView d_infil_cum_, d_infil_since_, d_coupling_cum_, d_subcatch_recharge_;
+    DView d_infil_host_, d_coupling_host_; ///< host-written applied entries awaiting the fold (nt)
+    DView d_pin_coupling_;                 ///< the pinned cells' host coupling_applied (np)
+    IView d_subcatch_ptr_, d_subcatch_cells_; ///< the cells of each subcatchment, ascending (CSR)
+    /// Fold output: per block infiltration, storage and evaporation, then the recharge per
+    /// subcatchment.
+    DView d_fold_out_;
+    std::vector<double> fold_out_host_, pin_coupling_host_;
+    /// The state arrays hold pending applied values: the next fold uploads them whole.
+    bool host_applied_dirty_ = true;
+    bool cum_host_stale_ = false, memory_host_stale_ = false, subcatch_host_stale_ = false;
+    /// Size each mirror to its bound vector, uploading the host contents on a shape change.
+    void syncLedgerMirrors();
+    /// Host residency of the surface arrays (plan S4). After a publish the state arrays volume,
+    /// head, depth and edge_flux and the momentum copies are stale until a reader asks: ensureHost
+    /// pulls whole arrays, ensureHostCells only the registered reader cells (coupling, outfall,
+    /// boundary) and the boundary slots of edge_flux. With OPENSWMM_2D_POISON_STALE set, the
+    /// stale arrays are filled with NaN first, so a reader that forgot to ask fails loudly.
+    unsigned host_valid_ = 0;       ///< HostField bits whose whole host array is current
+    unsigned host_list_valid_ = 0;  ///< HostField bits current at the registered cells only
+    std::vector<int> router_cells_; ///< the cells the router registered
+    std::vector<int>
+        host_cells_; ///< router cells, pinned cells and boundary cells: ascending, unique
+    bool host_cells_dirty_ = true; ///< host_cells_ must be rebuilt from its three sources
+    bool poison_stale_ = false;
+    IView d_host_cells_;
+    DView d_gather_; ///< gather scratch: the reader cells, or the boundary slots
+    std::vector<double> gather_host_;
+    void markHostStale(); ///< after a publish: every surface array stale (NaN under the switch)
+    void rebuildHostCells();
+    /// The 30 s refresh on the device (plan S5): the continuity residual, the cell velocity and
+    /// the statistics envelopes, with the span start, computed where the arrays live and pulled at
+    /// the report step (kHostStats, kHostVelocity, kHostSpanStart).
+    DView d_old_volume_, d_old_depth_, d_cont_err_, d_face_vx_, d_face_vy_;
+    DView d_stat_max_depth_, d_stat_max_velocity_, d_stat_max_cont_err_, d_stat_cum_volume_;
+    DView d_stat_max_head_, d_stat_min_head_, d_stat_depth_time_, d_stat_vx_time_, d_stat_vy_time_;
+    DView d_stat_time_max_depth_, d_stat_time_max_velocity_, d_stat_peak_vx_, d_stat_peak_vy_;
+    /// Per-slot geometry of the velocity least squares (computeFaceVelocity's reads): neighbor
+    /// cell, boundary edge index, length, face elevation, conveyance, outward normal and endpoint
+    /// elevations; per cell, the vertex count.
+    IView d_slot_nbr_, d_slot_bc_, d_cell_nv_;
+    DView d_slot_len_, d_slot_mz_, d_slot_conv_, d_slot_vnx_, d_slot_vny_, d_slot_zlo_, d_slot_zhi_;
+    void buildStatisticsArrays(const MeshData& mesh, const SurfaceStateData& state);
     double t_last_sync_ = 0.0;
     int cycles_since_rebuild_ = 1000;
     double last_dt_ = 0.0;
@@ -462,6 +523,20 @@ private:
     // ---- internals (public for nvcc extended-lambda access) ----------------
 public:
     void refreshConveyance(); ///< Upload changed face factors and refresh LI cell discharge.
+    /// Plan S3 fold kernels. The block fold sums each kLedgerBlock-cell block in cell order into
+    /// d_fold_out_ (infiltration volume, storage, evaporation) and, when consuming, adds the
+    /// pending applied ledgers into the cumulative mirrors and clears them; the subcatchment fold
+    /// adds each subcatchment's applied infiltration volume in ascending cell order first.
+    void ledgerBlockFold(bool consume, bool infiltration, int nblocks);
+    void ledgerSubcatchFold(int nblocks);
+    /// Plan S4 gather: host[k] = view(index(k)) for k < n, through d_gather_.
+    void gatherToHost(std::vector<double>& host, const DView& view, const IView& index, int n);
+    /// Plan S5 kernels: the continuity residual over dt, the least-squares cell velocity (LI and
+    /// DW), the momentum velocity (FULL_SWE) and the statistics envelopes over the span.
+    void statsContinuityDev(double dt);
+    void statsVelocityDev();
+    void momentumVelocityDev();
+    void statsEnvelopesDev(double span);
     /**
      * @brief Launch reconstruction of every device cell head/depth from canonical device volume.
      * @note Uses prepared triangle geometry and selected FLAT/VFR closure. Changes only device

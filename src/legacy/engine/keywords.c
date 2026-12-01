@@ -103,8 +103,9 @@ char* RainTypeWords[] = {w_INTENSITY, w_VOLUME, w_CUMULATIVE, NULL};
 char* RainUnitsWords[] = {w_INCHES, w_MMETER, NULL};
 char* RelationWords[] = {w_TABULAR,   w_FUNCTIONAL, w_CYLINDRICAL, w_CONICAL,
                          w_PARABOLIC, w_PYRAMIDAL,  NULL};
-char* ReportWords[] = {w_DISABLED,  w_INPUT,    w_SUBCATCH, w_NODE,      w_LINK, w_CONTINUITY,
-                       w_FLOWSTATS, w_CONTROLS, w_AVERAGES, w_NODESTATS, NULL};
+char* ReportWords[] = {w_DISABLED, w_INPUT,      w_SUBCATCH,    w_NODE,
+                       w_LINK,     w_CONTINUITY, w_FLOWSTATS,   w_CONTROLS,
+                       w_AVERAGES, w_NODESTATS,  w_STATS_COUNT, NULL};
 char* RouteModelWords[] = {w_NONE, w_STEADY, w_KINWAVE, w_XKINWAVE, w_DYNWAVE, NULL};
 char* RuleKeyWords[] = {w_RULE, w_IF, w_AND, w_OR, w_THEN, w_ELSE, w_PRIORITY, NULL};
 char* SectWords[] = {
@@ -121,8 +122,7 @@ char* SectWords[] = {
 char* SnowmeltWords[] = {w_PLOWABLE, w_IMPERV, w_PERV, w_REMOVAL, NULL};
 char* SurchargeWords[] = {w_EXTRAN, w_SLOT, NULL};
 char* BackflowQualWords[] = {w_LAST, w_ZERO, NULL};
-char* TempKeyWords[] = {w_TIMESERIES, w_FILE,          w_WINDSPEED, w_SNOWMELT,
-                        w_ADC,        w_INTERPOLATION, NULL};
+char* TempKeyWords[] = {w_TIMESERIES, w_FILE, w_WINDSPEED, w_SNOWMELT, w_ADC, NULL};
 char* TransectKeyWords[] = {w_NC, w_X1, w_GR, NULL};
 char* TreatTypeWords[] = {w_REMOVAL, w_CONCEN, NULL};
 char* UHTypeWords[] = {w_SHORT, w_MEDIUM, w_LONG, NULL};

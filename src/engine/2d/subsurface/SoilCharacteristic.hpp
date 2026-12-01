@@ -85,6 +85,14 @@
  *          closure B (the σ column, which integrates the real Richards flux and needs none of
  *          this). The closure ladder's numbers are in the plan memo above.
  *
+ * @note A water table rising under a column at rest is the closed form's largest departure from
+ *       the σ column, accepted as a limitation on 2026-11-30. Its peak rise is 9–28 % lower than
+ *       the 32-layer column's (Gardner, Russo, van Genuchten; L = 2 m), and it reaches 90 % of its
+ *       change up to 1.8x later. The σ column's capillary fringe yields little water per meter of
+ *       rise (Gillham 1984), while the bulk store's yield is θ_s − θ_bot. ENSLAVED, this closure at
+ *       an infinite rate, rises less still, so no rate law closes the gap. Use CLOSURE SIGMA where
+ *       a rising table's peak or timing matters (Hydrology manual §9.3).
+ *
  * @ingroup engine_2d
  *
  * @author    Caleb Buahin <caleb.buahin@gmail.com>
@@ -205,7 +213,10 @@ Curve curve(const Params& p, double psi) noexcept;
  * independent calls of one function pipeline at 2.6 ns (`exp`) and 8 ns (`pow`) each
  * (2026-11-26, Apple M1 Max). curve() is this with n = 1, so the two agree bit for bit.
  *
- * @param[in] psi n finite suction magnitudes (m); @param[out] out n curves. No allocation.
+ * @param[in] p Borrowed validated SI soil law, as for curve().
+ * @param[in] psi n finite suction magnitudes (m).
+ * @param[in] n Number of elements in @p psi and @p out.
+ * @param[out] out n curves. No allocation.
  */
 void curveBatch(const Params& p, const double* psi, int n, Curve* out) noexcept;
 
@@ -229,7 +240,10 @@ double suctionAtSaturation(const Params& p, double Se) noexcept;
  * elements so the `log1p` calls are independent. Same per-element iterates and results as the
  * scalar form, which is this with n = 1.
  *
- * @param[in] Se n finite saturations; @param[out] psi n suctions (m). No allocation.
+ * @param[in] p Borrowed validated SI soil law, as for suctionAtSaturation().
+ * @param[in] Se n finite saturations.
+ * @param[in] n Number of elements in @p Se and @p psi.
+ * @param[out] psi n suctions (m). No allocation.
  */
 void suctionAtSaturationBatch(const Params& p, const double* Se, int n, double* psi) noexcept;
 

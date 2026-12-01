@@ -23,10 +23,213 @@ retroactive.
 
 ## [Unreleased]
 
-- **On the reduced path the dynamic wave device backend also forms the node routing totals and the system sums.** The node loop of the routing mass balance (with the backflow rewrite of an outfall's inflow and the outfall exports), the node totals, the final stored volume and the system outfall flow run on the device, and a step downloads nine sums instead of the node and link state. The sums are added in a fixed tree of 32-term blocks, so a run repeats bit for bit on any backend and thread count. The per-element results, the hot start and the per-element statistics are unchanged. The totals of the Flow Routing Continuity table, the system flooding and outflow of the binary output and the system peak flow of the Outfall Loading Summary come from these sums and can differ from the CPU solver's in the last bits; printed or cast to float, that shows at most as one unit in the last digit. A model with an outfall routed to a subcatchment keeps the per-step path. GPU plugin ABI 19: rebuild plugins.
-- **The dynamic wave device backend keeps the statistics, the old state and the report-time results on the device.** A model with no per-step host reader of the routing state takes the reduced path, decided once at the start of the run; a control rule, water quality, groundwater, `SAVE OUTFLOWS`, `REPORT AVERAGES`, `SKIP_STEADY_STATE`, `[EVENTS]`, `[REPORT] LINK_STEPS`, a checkpoint session, an API callback or a plugin other than the binary output and the default report keeps the per-step download. On the reduced path the device rolls the old state, sets the outfall rows and the node heads, updates the per-element statistics and, at report times, forms the node and link results in display units as float, and each step downloads only the arrays the host's system sums read. An API call, a hot start save and the end of the run bring the whole state back first. Results are unchanged: on the OpenMP backend the binary output, the hot start and the report are the CPU solver's, bit for bit. GPU plugin ABI 18: rebuild plugins.
-- **`DW_BACKEND OMP`, `CUDA`, `HIP` or `SYCL` runs the dynamic wave Picard loop on the Kokkos plugin.** For a model of junctions, FREE, NORMAL or FIXED outfalls and single-barrel CIRCULAR or RECT_CLOSED conduits under `SURCHARGE_METHOD EXTRAN` or `SLOT` and `NODE_CONTINUITY EXPLICIT`, the plugin runs every Picard iteration of a routing step (link geometry, momentum and flow limits, node flows and depths with the convergence test, outfall depths) and the Courant step search; `AUTO` stays on the CPU. The routing state stays on the device between steps: the static network is uploaded once, each step uploads the lateral inflows and only the values the host changed (control settings, outfall stages, API writes) in one pinned copy, and downloads the node, link and conduit state in one copy. Any other model runs the CPU solver with WARNING 111 naming the first thing outside the scope, and so does the rest of a run from the step on which a 2D coupling, an API forcing or an aquifer exchange appears. On the OpenMP backend the binary output, the end-of-run hot start and the report are the CPU solver's, bit for bit, at one thread and at four (`test_engine_dw_device_*`). On CUDA the results differ from the CPU solver's in the last bits (below float32 resolution in the binary output on the named decks). GPU plugin ABI 17: rebuild plugins.
+- **On the reduced path the dynamic wave device backend also forms the node routing totals and the system sums.** The node loop of the routing mass balance (with the backflow rewrite of an outfall's inflow and the outfall exports), the node totals, the final stored volume and the system outfall flow run on the device, and a step downloads nine sums instead of the node and link state. The sums are added in a fixed tree of 32-term blocks, so a run repeats bit for bit on any backend and thread count. The per-element results, the hot start and the per-element statistics are unchanged. The totals of the Flow Routing Continuity table, the system flooding and outflow of the binary output and the system peak flow of the Outfall Loading Summary come from these sums and can differ from the CPU solver's in the last bits; printed or cast to float, that shows at most as one unit in the last digit. A model with an outfall routed to a subcatchment keeps the per-step path. GPU plugin ABI 22: rebuild plugins.
+- **The dynamic wave device backend keeps the statistics, the old state and the report-time results on the device.** A model with no per-step host reader of the routing state takes the reduced path, decided once at the start of the run; a control rule, water quality, groundwater, `SAVE OUTFLOWS`, `REPORT AVERAGES`, `SKIP_STEADY_STATE`, `[EVENTS]`, `[REPORT] LINK_STEPS`, a checkpoint session, an API callback or a plugin other than the binary output and the default report keeps the per-step download. On the reduced path the device rolls the old state, sets the outfall rows and the node heads, updates the per-element statistics and, at report times, forms the node and link results in display units as float, and each step downloads only the arrays the host's system sums read. An API call, a hot start save and the end of the run bring the whole state back first. Results are unchanged: on the OpenMP backend the binary output, the hot start and the report are the CPU solver's, bit for bit. GPU plugin ABI 21: rebuild plugins.
+- **`DW_BACKEND OMP`, `CUDA`, `HIP` or `SYCL` runs the dynamic wave Picard loop on the Kokkos plugin.** For a model of junctions, FREE, NORMAL or FIXED outfalls and single-barrel CIRCULAR or RECT_CLOSED conduits under `SURCHARGE_METHOD EXTRAN` or `SLOT` and `NODE_CONTINUITY EXPLICIT`, the plugin runs every Picard iteration of a routing step (link geometry, momentum and flow limits, node flows and depths with the convergence test, outfall depths) and the Courant step search; `AUTO` stays on the CPU. The routing state stays on the device between steps: the static network is uploaded once, each step uploads the lateral inflows and only the values the host changed (control settings, outfall stages, API writes) in one pinned copy, and downloads the node, link and conduit state in one copy. Any other model runs the CPU solver with WARNING 111 naming the first thing outside the scope, and so does the rest of a run from the step on which a 2D coupling, an API forcing or an aquifer exchange appears. On the OpenMP backend the binary output, the end-of-run hot start and the report are the CPU solver's, bit for bit, at one thread and at four (`test_engine_dw_device_*`). On CUDA the results differ from the CPU solver's in the last bits (below float32 resolution in the binary output on the named decks). GPU plugin ABI 20: rebuild plugins.
 - **`[OPTIONS] DW_BACKEND` names where `FLOW_ROUTING DYNWAVE` runs.** It takes `CPU`, `AUTO` (the default), `OMP`, `CUDA`, `HIP` or `SYCL` in any case, through the input file, the options API, the `.inp` and GeoPackage writers, and the `OPENSWMM_DW_BACKEND` environment variable, which overrides it (an unrecognised value acts as `CPU`). Results are unchanged, and a model without the key runs as before. `DwBackendOption.*`.
+- **A run on a reopened engine handle prints the same Flow Routing Continuity as on a fresh handle.** The printed flow
+  terms integrate each routing step's rates over two half steps, the first with the previous step's rates; the engine
+  kept those rates from the previous run on the handle, so a reopened run's first step added half a step of the last
+  run's final flows (50 cfs of dry weather flow at 30 s steps: 0.689 against 0.671 acre-feet). A run now starts with
+  no previous step. Gate `ComponentMetadata.ReopenedHandleStartsItsRoutingTotalsAfresh`.
+- **Reported Max Depth is the largest reported depth under `[REPORT] AVERAGES`.** With averages on, the binary output
+  stores each report period's average depth, and the Node Depth Summary's Reported Max Depth is the largest of those
+  (legacy output_saveAvgResults). OpenSWMM 6.0 took the depth interpolated to each report time instead, below its own
+  output's maximum (the reporter's InletTest of USEPA #139: P4 5.46 ft against 5.67 ft). openswmm-legacy (with EPA
+  SWMM 5.2.4) multiplied the average, already in report units, by the length conversion again, so SI depths read 0.3048
+  of it, and read the reported nodes' averages by node index, past their end when a node was not reported (a crash on
+  a four-node SI deck reporting two). Both engines now take every node's period average in report units; legacy
+  averages every node and writes the reported ones. Gate `MCReportParity.ReportedMaxDepthIsTheLargestPeriodAverage`.
+- **Finite-volume routing runs a model with street inlets and pollutants.** The FV quality transport mixes over the
+  water the solver accepted and requires every node and conduit to close; a street inlet moves water between its
+  street and capture nodes' lateral flows, which no solver flux shows, so both nodes missed it by the same volume and
+  the run stopped at the first capture ("FV quality accepted-water graph does not close"). The water each inlet moved
+  over the step, through every per-cycle re-solve, is now a transfer in that graph carrying the donor's mixture: the
+  reporter's InletTest of USEPA #139 with 100 mg/L TSS completes under FV, its sewer nodes carry 100 mg/L and quality
+  continuity is 0.00 %. Gate `InletSubmergence.FiniteVolumeQualityCarriesCapturedMass`. (#32)
+- **The Quality Routing Continuity block reads the same in both engines.** OpenSWMM 6.0 printed its exact quality
+  ledger (each step's rate times the step), where SWMM 5 integrates each step's rates over two half steps, as 6.0
+  already did for the Flow Routing Continuity block: on a deck with steady CONCEN and MASS inflows 6.0 printed
+  194.444 lbs of TSS External Inflow against 194.432 lbs (EPA SWMM 5.2.4, legacy). The printed quality terms now
+  follow the same half-step rule (FV: accepted-window totals); the ledger behind the API is unchanged.
+  openswmm-legacy (with EPA SWMM 5.2.4) also counted the mass a conduit or node holds when it dries twice in Final
+  Stored Mass, once in each half-step update of the routing totals; it is counted once, as 6.0 does (0.416 -> 0.409
+  lbs on that deck; continuity 0.011 % -> 0.015 %). Gate `DwVariableStepParity.MfactorConvertsOnlyAMassInflow`
+  (whole block, both engines).
+- **Routing continuity closes when a street inlet's capture node rises far above its rim.** A capture node no longer
+  floods under dynamic wave, but a junction's own volume ends at its rim while the node update raises its depth over
+  MIN_SURFAREA, so the water standing above the rim was in no node's volume: one grate over a 1 ft capture junction
+  draining through a 0.25 ft pipe rose 8.6 ft over the rim and read +2.8 % routing continuity in both engines (EPA's
+  dae725b1 build: 2.804 %). That water is now the capture node's stored volume, (depth - full depth) x MIN_SURFAREA:
+  -0.21 % (EPA SWMM 5.2.4, which floods the node: -0.49 %). The reporter's InletTest of USEPA #139 moves from 0.751 %
+  to 0.743 % (EXTRAN) and from -0.220 % to -0.232 % (SLOT); depths are unchanged. openswmm-legacy 5.3.0 and OpenSWMM
+  6.0 alike. Gates `InletSubmergence.CaptureNodeAboveItsRimKeepsItsWater` and
+  `InletCaptureDeck.SurchargedCaptureNodeBackflowClosesContinuity`. (#32)
+- **Results change under finite-volume routing for every street inlet whose sewer node reaches street level.** The
+  submerged-inlet scheme of dynamic wave now applies under `FLOW_ROUTING FV` too: a capture node has no rim (it
+  neither floods nor ponds) and its inlet passes water by the head difference between the street and capture nodes,
+  limited to the volume that brings the two heads level. Both nodes keep their own storage (never spliced out as
+  pass-through junctions or solved as storage-less ones), as a structure's end nodes do, and under
+  `FV_STRUCTURE_COUPLING SUBSTEP` (the default) a submerged inlet's exchange is re-solved against the solver's heads
+  with the outfall stages. The FV solver had held a capture node at its rim and returned its flooding through the
+  inlet: on the reporter's InletTest of USEPA #139 the upper sewer node sat at 4.07 ft against its 3.94 ft rim and
+  flooded for 3.2 h; it now peaks at 5.34 ft (the reporter's orifice model under FV: 5.10 ft) with no flooding and
+  -0.03 % routing continuity. Gate `InletSubmergence.FiniteVolumeCaptureNodeRisesWithoutChatter`. (#32)
+- **A submerged street inlet no longer makes its sewer node chatter under dynamic wave.** Once a capture node's
+  head reaches the street, the inlet's exchange between the street and sewer nodes may not carry their heads past
+  their common level within a routing step (|q| dt <= |H_street - H_sewer| S1 S2 / (S1 + S2), S the two nodes'
+  surface areas), and it is recomputed in every dynamic wave iteration of the step against that iteration's heads.
+  Computed once per step from the heads at its start, it overshot a capture node above its crown, which under SLOT
+  surcharging (the default) stores only the slot's width: on the reporter's InletTest of USEPA #139 as posted the
+  upper sewer node swung by up to 6.3 ft between 5 s steps and peaked at 9.15 ft (EPA's dae725b1 build: 8.7 ft); it
+  now peaks at 5.47 ft (the reporter's orifice model: 5.18 ft) and routing continuity is -0.22 %. Results under
+  EXTRAN surcharging are unchanged. openswmm-legacy 5.3.0 and OpenSWMM 6.0 alike, step for step. Gates
+  `InletSubmergence.SlotSurchargedCaptureNodeDoesNotChatter` and
+  `SolverInletSubmergence.SlotSurchargedCaptureNodeDoesNotChatter`. (#32)
+- **Quality continuity changes for 6.0 models with street inlets and pollutants.** A street node whose inlet captures
+  flow has a negative lateral, which the mass balance books as pollutant mass leaving the system; the captured share
+  goes to the sewer instead, and openswmm-legacy (like SWMM 5) takes it back out of the outflow total
+  (`inlet_adjustQualOutflows`). OpenSWMM 6.0 had ported only the flooding half of that routine, so captured mass was
+  booked as lost: the reporter's InletTest of USEPA #139 with a 100 mg/L TSS inflow read -14.4 % quality continuity
+  against legacy's -1.27 %; it now reads legacy's. Gate `InletSubmergence.CapturedPollutantMassStaysInTheSystem`.
+  (#32)
+- **Results change under dynamic wave for every street inlet whose sewer node reaches street level.** As in
+  L. Rossman's `inlet_improvement` revision of EPA SWMM (dae725b1, 2023, never released), a node that receives
+  captured flow no longer surcharges or floods, and its inlet passes water by the head difference between the street
+  and the sewer: an on-sag inlet captures for the effective depth H_street - max(H_sewer, Z_street) and returns water
+  to the street once the sewer is higher; an on-grade inlet over a sewer at street level captures the smaller of its
+  on-grade and on-sag capture; a custom diversion-curve inlet captures nothing once submerged. SWMM 5 held such a
+  node at its rim, flooded it and returned the flooding, so the sewer could never rise above the street. On the
+  reporter's InletTest of USEPA #139 under EXTRAN the upper sewer node peaks at 5.19 ft (5.2.4: held at its 3.94 ft
+  rim; the reporter's orifice model: 5.18 ft), nothing floods, and routing continuity is 0.75 % (dae725b1: 0.751 %)
+  and quality continuity -1.27 % (5.2.4: 28.5 %). Kinematic wave and steady flow keep SWMM 5's overflow rule.
+  openswmm-legacy 5.3.0 and OpenSWMM 6.0 alike. Gates `InletSubmergence.*` and
+  `test_legacy_solver_inlet_submergence`. (#32)
+- **Results change for every model with street inlets on two or more capture nodes whose capture nodes flood.**
+  A capture node's overflow returns to the street through the inlets that drain into it, split by open area (or by
+  count for custom inlets), as in EPA SWMM 5.2.4. openswmm-legacy's refactor had pooled every inlet of the model into
+  one bucket (and wrote node indices into the file's Manning roughness), and OpenSWMM 6.0 copied the pooling for
+  parity, so a node with one inlet returned only its share of the whole model's inlet area and the rest of its
+  overflow left the model unbooked: EPA Example 7 with inlets read 3.64 % routing continuity (5.2.4: 0.01 %), the
+  reporter's InletTest of USEPA #139 under EXTRAN 12.1 % (5.2.4: 1.7 %), a two-capture-node KINWAVE deck 32.8 %
+  (5.2.4: -0.53 %).
+  Both engines now read 0.03 %, 1.6 % and -0.53 %; the inlet parity set passes against EPA SWMM 5.2.4. Gates
+  `InletBackflowRatio.*` and `test_legacy_solver_inlet_backflow_ratio`. (#32)
+- **Results change for a FLOW or CONCEN `[INFLOWS]` row whose Mfactor is not 1.** OpenSWMM 6.0 multiplied such a
+  row by its Mfactor, which SWMM 5 (and openswmm-legacy) reads for a MASS row only, so `J9 FLOW Hydro FLOW 0.5 1`
+  halved J9's inflow. On the #41 chain of short conduits that alone moved 6.0's dynamic-wave variable step off
+  legacy's (3,788 steps averaging 5.70 s against 2,451 averaging 8.81 s, as in EPA SWMM 5.2.4); the two now take
+  the same steps and print the same statistics. Every one of the repository's 34 variable-step dynamic-wave decks
+  that both engines run now takes the same steps in each (the others use 6.0-only sections). Use Sfactor to scale a
+  FLOW or CONCEN inflow. Gates `DwVariableStepParity.*`; the #41 report test now compares both engines on the
+  chain deck too.
+- **Results change under `FLOW_ROUTING FV` wherever a junction between two conduits of one section pressurizes.**
+  Every pressurized degree-2 junction left the pass-through splice for the solved path, whose ghost head costs
+  about 0.2 v^2/2g at each junction: on the benchmarks' rapid-fill pipe (1 m, 500 m in 25 conduits, 2 m3/s) the
+  head drop over 400 m read 2.984 m against the friction slope's 1.647 m. Such a junction now keeps the splice
+  until a cell beside it reaches the junction rim (1.529 m); a junction whose two conduits differ in section takes
+  the solved path as soon as it pressurizes, as before, and an overloaded junction still floods at its rim
+  (`FvEngine.AnOverloadedPassThroughJunctionFloodsAtItsRim`). On Bellinge (1D, 5 h storm) routing continuity
+  stays 0.000 %, flooding moves from 1.276 to 1.234 10^6 L, and junction peaks more than 10 m above the rim go from
+  22 to 11. Gate `FvRapidFill.FilledPipeChainKeepsTheFrictionHeadDrop`. (#224)
+- **FV local time stepping: a pipe cell that has just crossed into its Preissmann slot steps at the base step
+  (`FV_LTS_CROWN_TIER`, default `YES`).** Each crossing of a small pipe's crown overshoots the slot in
+  proportion to the cell's step, and local time stepping gave such cells their free-surface tier, several times
+  the base step, so their slot heads rang far above everything around them and the router published them as
+  junction stages ("spikes"). A closed cell that crosses up into the slot is now held on tier 0 for the next 8
+  re-tiers. Models whose cells never reach their crowns, and every run with `FV_LTS NO`, give identical results;
+  surcharging FV models under local time stepping change. `FV_LTS_CROWN_TIER NO` restores the previous schedule.
+- **Results change under `SURCHARGE_METHOD SLOT` wherever a conduit end rises above or falls below its crown.** Since
+  the slot area became the integral of the Sjoberg width (CON-18, #171), a node whose head crossed the crown in one
+  step, as a filling bore carries it, took the slot width at its new depth (the narrowest on a rising step) as its
+  surface area, while the conduit then held the top of the closed section and the slot up to that depth: the
+  benchmarks' rapid-fill pipe (1 m, 500 m, 2 m3/s) read -2.35 % routing continuity, which neither a smaller step
+  (-3.97 % at 0.25 s, -2.05 % at 0.05 s) nor more trials (-4.64 % at 400) reduced, against -0.44 % in EPA SWMM
+  5.2.4. In subcritical flow each surface-area width whose step reaches above the crown is now the change in the
+  conduit's area over the step divided by the change in depth: -0.92 %, falling with the step to -0.52 % at 0.05 s.
+  openswmm-legacy 5.3.0 and OpenSWMM 6.0 alike, byte for byte; EXTRAN, DYNAMIC_SLOT and TPA are unchanged. Gates
+  `SlotRapidFill.*` and `test_legacy_solver_slot_rapid_fill`. (#225)
+- **Results change in the last bits for 2D runs with `CORIOLIS LATITUDE` or `CORIOLIS CONSTANT_F`:
+  the Coriolis term uses a portable sin and cos, so a 2D run with Coriolis is one result on every
+  platform.** The system sin and cos differ in the last bit between macOS, glibc, the Windows UCRT
+  and musl, and the Coriolis rotation called them twice per step. `openswmm::pmath::sin` and `cos`
+  (`src/engine/math/PortableMathKernels.hpp`) port musl's, within 1 ulp, for arguments below
+  2^20·π/2; the rotation angle (half a step times f) and the latitude never come near that bound,
+  and larger arguments fall back to the system libm. Over 10.3 million arguments they give musl's
+  own bits under Emscripten and the same bits natively on arm64 and x86-64. The CPU marcher, the
+  Kokkos OpenMP plugin and the latitude's f all use them, so the two backends stay bit-identical;
+  `Aquifer2D.TwoDimensionalOnlyRunIsOneResultOnEveryPlatform` gains a surface-only Coriolis case
+  (the optional momentum physics refuses an aquifer) whose final state every CI platform must
+  reproduce. Runs without Coriolis are unchanged. The reported cell
+  slope and aspect (atan2) and the WebGPU backend's single-precision trigonometry still use the
+  system functions.
+- **The routing accuracy lists name every element above SWMM 5's threshold, and the Node Inflow and Link Flow
+  summaries carry the same statistics for every element; reports change for every dynamic-wave model.** Highest
+  Continuity Errors, Time-Step Critical Elements, Highest Flow Instability Indexes and Most Frequent Nonconverging
+  Nodes listed only the five largest, too few to debug a large unstable model. They now list every element whose
+  value passes SWMM 5's own threshold (a continuity error or time-step criticality above 1 %, an instability index
+  above 1, any nonconvergence), ranked as before; a new `[REPORT] STATS_COUNT n | ALL` (default ALL; 5 reproduces
+  SWMM 5) caps them, and is ERROR 211 below 1. Each continuity line also gives the error volume, the Node Inflow
+  Summary gains the flow balance error volume and the time-step-critical share of every node, and the Link Flow
+  Summary the time-step-critical share and the flow instability index of every link (also in the summary-table C
+  API). openswmm-legacy 5.3.0 and OpenSWMM 6.0 alike. OpenSWMM 6.0 also counted fewer flow turns than legacy: a step
+  with no flow change reset its sign to 0, where legacy's `SGN` (and EPA SWMM 5.2.4's) gives +1, so the next
+  falling step was not a turn; it now matches. Gates `ReportStatsLists.*` and
+  `test_legacy_solver_report_stats_lists`. (#41, EPA SWMM #32)
+- **Report columns never run together.** A flow, volume or pollutant load wider than its summary-table column
+  fused with the value before it (`321741.00321741.00` in a Node Inflow Summary, unreadable for people and
+  parsers). Both engines now print such a value in exponent form in the same width (`2.5e+06` in the 9-character
+  flow column); a value that fits prints exactly as before, so every report that fit is byte-identical. Covers
+  the flow, volume and load columns of the node, link, outfall, storage, pumping, runoff and washoff summaries.
+  Gates `ReportWideNumbers.*` and `test_legacy_solver_report_wide_numbers`. (#35, EPA SWMM #109)
+- **A `[POLLUTANTS]` row can give a default concentration for direct inflows: `Cinflow`, the 13th column
+  (after `Mwt`), in openswmm-legacy 5.3.0 and OpenSWMM 6.0.** Rainfall, groundwater, RDII and dry weather flow
+  each had a global concentration; direct `[INFLOWS]` FLOW inflows did not, so a tracer on baseflows needed a
+  CONCEN row at every node. Every FLOW inflow now carries `q * Cinflow` for a pollutant unless the node has its own
+  CONCEN or MASS row for it, which displaces the default (as a `[DWF]` pollutant row displaces `Cdwf`). The
+  writer emits the column outside the SWMM 5 profile, the GeoPackage schema gains `inflow_conc` (older files
+  migrate), the C API gains `swmm_pollutant_get/set_inflow_conc` and the legacy API `swmm_POLLUT_INFLOW_CONCEN`,
+  Python exposes `Pollutant.inflow_conc`. A negative value is ERROR 211 in both engines. Results change only for
+  files that use the column. Gates `PollutInflowConcen.*` and `test_legacy_solver_pollut_inflow_concen`.
+  (#29, EPA SWMM #157)
+- **The input reference gives the `[STREETS]` gutter depression `a` and the `[INLET_USAGE]` local depression
+  `aLocal` in feet or meters.** Both were described as inches or millimeters, as in the EPA SWMM 5.2 manual, while
+  both engines (and EPA SWMM 5.2.4) read them as lengths like the other street dimensions. The manual now says ft
+  or m; no engine behavior changes. (#34, EPA SWMM #111)
+- **The Doxygen build is warning-free and now fails on any warning.** `EXCLUDE_PATTERNS = */SWMM*` had
+  excluded the four `SWMMEngine*` core files, so the engine's main class was missing from the generated
+  documentation and its documented out-of-line definitions could not be matched; the legacy `climate.c`
+  local-function group closed before its definitions; 27 functions lacked `@param` lines; a few comments
+  carried stray Doxygen commands. All fixed; `docs/Doxyfile` sets `WARN_AS_ERROR = FAIL_ON_WARNINGS` and the
+  Documentation workflow carries Doxygen's exit status, so a new undocumented parameter or bad command fails
+  CI. (#18, EPA SWMM #180)
+- **The binary rainfall interface file's layout is documented, in `rain.c` and in the engine manual's
+  interface-file chapter, as the engine writes it.** The source comment gave the station-ID field as
+  "(MAXMSG+1 (=80) bytes)", its size before MAXMSG grew to 1024 in SWMM 5.2, so a file written to it did not
+  read. The layout is a 10-byte stamp, a 4-byte gage count, one 1037-byte header per gage (a 1025-byte
+  NUL-terminated station ID, the interval, the start byte and the end byte + 1 of its records) and 12-byte
+  records (8-byte SWMM date, 4-byte float inches); `test_legacy_solver_rain_interface_layout` writes a file
+  and reads it back from that description, and OpenSWMM 6.0's `USE / SAVE RAINFALL` warning (the file is not
+  used there; rain data files are read directly) is pinned. (#15, EPA SWMM #186)
+- **An invalid cross section is ERROR 119 in OpenSWMM 6.0, as in openswmm-legacy 5.3.0.** Since #188, legacy
+  5.3.0 reports a cross section its shape rules refuse, a Geom1 of zero or less included, as `ERROR 119:
+  invalid cross section for Link C1`; 6.0 still reported it as `ERROR 211: invalid number`, so the two
+  engines refused the same deck with different codes (31 benchmark decks). 6.0 now reports ERROR 119 too,
+  keeping the value or geometry it adds for want of a line number: `ERROR 119: invalid cross section for Link
+  C1 (Geom1 0 in [XSECTIONS] must be > 0)` and `ERROR 119: invalid cross section for Link C1 (Geom1-4: 1 1.2 0
+  0)`. A Geom1 that is not a number stays ERROR 211 naming it, as in both legacy engines. EPA SWMM 5.2.4
+  reports these as ERROR 211 with an empty token. Gate `XsectErrorNamesLink.EveryRefusalIsErrorCode119LikeLegacy`.
+- **Documented limitation: under `CLOSURE CLOSED_FORM`, a water table rising under a column at rest
+  peaks 9 to 28 % lower than in the Richards column and settles up to 1.8 times later.** On a 2 m
+  column given a 600 s saturated inflow pulse, the closed-form table peaked at 3.9, 7.8 and 9.1 mm
+  (Gardner, Russo, van Genuchten) against 4.3, 8.9 and 12.6 mm in the 32-layer `SIGMA` column, and
+  reached 90 % of its change 1.2 to 1.8 times later. The difference is the yield of the capillary
+  fringe (Gillham, 1984), a property of the soil profile that the bulk store does not carry.
+  `ENSLAVED`, the closed form at an infinite rate, rises less still, so no relaxation rate closes
+  the gap; a deficit-side front law was evaluated and rejected on that ground. The limitation is
+  accepted. Set `CLOSURE SIGMA` on cells where a rising table's peak or timing matters: on the
+  19 602-cell aquifer bench deck at one thread it costs about 3.6 times the closed form's run time.
+  No result changes. Reference manual Hydrology 9 §9.3.
 - **The Link Pollutant Load Summary reports the net load carried in each link's direction.** SWMM 5 summed
   |Q| C dt, so mass that sloshed back and forth through a reversing link was counted each way: in the reporter's
   model one link reported 20.0 lb against a net 2.6 lb, and another 12.2 lb against 9.8 lb. The load is now
@@ -47,15 +250,19 @@ retroactive.
   rate within the remaining storage. Results change only for catchments that stay ponded without rain long
   enough to reach the drying time. Gates `CurveNumInterEvent.*` and `test_legacy_solver_cn_interevent`.
   (#7, EPA SWMM #206)
-- **`[TEMPERATURE] INTERPOLATION LEGACY | CONTINUOUS` chooses how a climate file's daily extremes become
-  hourly temperatures.** The SWMM 5 sinusoids end each night at the current day's minimum and restart at
-  midnight from the next day's, so consecutive days with different minima meet with a step: Lawrence MA's
-  3 February 2023 (minimum -10 F after a day at 22 F) dropped 19.6 F in one 15-minute step, in legacy, EPA
-  SWMM 5.2.4 and OpenSWMM 6.0 alike. CONTINUOUS follows the Hydrology Reference's three periods, each a
-  half-cosine between the extremes it joins, the night ending at the next day's minimum at its sunrise, so the
-  temperature is continuous across midnight and stays between the extremes; the climate file is read one day
-  ahead for it. LEGACY stays the default and is bit-identical, in openswmm-legacy 5.3.0 and 6.0 alike. Gates
-  `TempInterpolation.*` and `test_legacy_solver_temp_interpolation`. (#14, EPA SWMM #187)
+- **Results change for every model that takes its temperature from a climate file: the daily extremes
+  now become sub-daily temperatures without a step at midnight.** The SWMM 5 sinusoids end each night at
+  the current day's minimum and restart at midnight from the next day's, so consecutive days with different
+  minima meet with a step: Lawrence MA's 3 February 2023 (minimum -10 F after a day at 22 F) dropped 19.6 F
+  in one 15-minute step, in legacy, EPA SWMM 5.2.4 and OpenSWMM 6.0 alike. Both engines now follow the
+  Hydrology Reference's three periods, each a half-cosine between the extremes it joins, the night ending at
+  the next day's minimum at its sunrise, so the temperature is continuous across midnight and stays between
+  the extremes; the climate file is read one day ahead for it, in openswmm-legacy 5.3.0 and 6.0 alike, and
+  the UEB snow forcing and the evaporation preview integrate and sample the same curve. The SWMM 5 scheme is
+  not kept as an option: the `INTERPOLATION LEGACY | CONTINUOUS` row of swmm6_rel 29a5ccee (never released)
+  is gone and reads as an unknown keyword (ERROR 205). Temperatures from a time series are unchanged. Gates
+  `ClimateFileTemperature.*`, `SubdailyTemp9.ConsecutiveDaysMeetAtMidnight` and
+  `test_legacy_solver_temp_interpolation`, which pin the same values in both engines. (#14, EPA SWMM #187)
 - **Results change for every 2D model, in the last bits: the 2D surface, its quality and its heat use the portable math.** Manning's cube root on every surface face (FULL_SWE, local inertial and diffusive kernels, the flux calculator, the Kokkos plugin, the cell closure and the pond model) and `hypot` for cell speeds, wall distances, edge, link and section lengths and groundwater dispersion now call a portable `cbrt` and `hypot` (`src/engine/math/PortableMathKernels.hpp`, adapted from musl: plain IEEE arithmetic and the correctly rounded `sqrt`, no fused multiply-add, header-inline so the CPU marcher, the Kokkos OpenMP plugin and the Metal worker's double CPU control share them; the Metal window's single-precision kernels keep their own `float` math) in every build. The 2D surface quality's buildup and washoff (`pow`, `exp`, `log`), the mesh and porous heat (`expm1`, `exp`, `log`) and the surface decay (`exp`) follow `OPENSWMM_PORTABLE_2D_MATH` like the subsurface; the mixing-length `pow(x, 2)` is now a product. Against Apple's libm the two new functions differ in the last bit on 11–13 % of arguments, and such differences moved a stiff 2D deck's outflow by percent between libms (2026-10-11). `test_engine_portable_math` checks `cbrt` and `hypot` within 1 ulp of a 60-digit reference and pins a cross-platform hash; `Aquifer2D.TwoDimensionalOnlyRunIsOneResultOnEveryPlatform` pins the final state of a 2D-only rain-on-slope run over a Russo aquifer, under both closures, which every CI platform must reproduce. A model coupled to the 1D network still inherits the system libm through the 1D side (legacy parity), and the setup trigonometry (rotation, Coriolis latitude) and the reported slope and aspect remain the system's. 1D results are unchanged (parity corpus 30/30).
 - **Storage exfiltration keeps its widest bank area above the point where a storage curve stops widening.**
   Legacy took the bank area as `MIN(area, bankMaxArea) - btmArea`, where `bankMaxArea` is the area at the top of

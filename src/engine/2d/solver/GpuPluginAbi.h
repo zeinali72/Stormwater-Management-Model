@@ -102,15 +102,21 @@ extern "C" {
 /* v16: plugins export the 1D network substep marcher factory
  * (openswmm_make_gpu_network_marcher / openswmm_destroy_gpu_network_marcher). No existing
  * layout changes; the bump keeps a core from attaching a marcher built against other headers. */
-/* v17: plugins export the dynamic wave Picard loop factory
+/* v17: ISurfaceSolver adds the ledger residency entry points (bindLedgers, foldLedgers,
+ * ensureHost, ledgersChangedOnHost), so the vtable changes. Rebuild surface plugins. */
+/* v18: ISurfaceSolver adds registerHostCells and ensureHostCells (the surface arrays stay on the
+ * device between publications), so the vtable changes. Rebuild surface plugins. */
+/* v19: ISurfaceSolver adds saveStateOnDevice and refreshStatisticsOnDevice (the 30 s continuity,
+ * velocity and statistics on the device), so the vtable changes. Rebuild surface plugins. */
+/* v20: plugins export the dynamic wave Picard loop factory
  * (openswmm_make_gpu_dw_marcher / openswmm_destroy_gpu_dw_marcher). No existing layout changes;
  * the bump keeps a core from attaching a marcher built against other headers. */
-/* v18: IDwDeviceMarcher adds statistics, sync and output, and its step records carry the reduced
+/* v21: IDwDeviceMarcher adds statistics, sync and output, and its step records carry the reduced
  * path fields (vtable and layout change). Rebuild GPU plugins. */
-/* v19: IDwDeviceMarcher adds the routing totals and the system sums (totals, balance), and its
+/* v22: IDwDeviceMarcher adds the routing totals and the system sums (totals, balance), and its
  * statistics record carries the node totals and outfall exports (vtable and layout change).
  * Rebuild GPU plugins. */
-#define OPENSWMM_GPU_ABI_VERSION 19
+#define OPENSWMM_GPU_ABI_VERSION 22
 
 /**
  * @name Surface solver capabilities (OpenSwmmGpuProbe::capabilities)
@@ -257,7 +263,7 @@ OPENSWMM_GPU_ABI void* openswmm_make_gpu_network_marcher(const OpenSwmmGpuProbe*
 OPENSWMM_GPU_ABI void openswmm_destroy_gpu_network_marcher(void* marcher);
 
 /**
- * @brief (v17) Create the device Picard loop of the classic dynamic wave solver.
+ * @brief (v20) Create the device Picard loop of the classic dynamic wave solver.
  *
  * @param[in] probe Probe record this plugin filled; requested_threads is honored by host backends.
  * @return Owning openswmm::dynwave::IDwDeviceMarcher* as void*, or NULL with the reason available
@@ -266,7 +272,7 @@ OPENSWMM_GPU_ABI void openswmm_destroy_gpu_network_marcher(void* marcher);
 OPENSWMM_GPU_ABI void* openswmm_make_gpu_dw_marcher(const OpenSwmmGpuProbe* probe);
 
 /**
- * @brief (v17) Destroy a dynamic wave marcher through the plugin that allocated it; NULL is safe.
+ * @brief (v20) Destroy a dynamic wave marcher through the plugin that allocated it; NULL is safe.
  * @param[in] marcher Owned result of openswmm_make_gpu_dw_marcher from this loaded plugin.
  */
 OPENSWMM_GPU_ABI void openswmm_destroy_gpu_dw_marcher(void* marcher);

@@ -194,7 +194,11 @@ add_gtest_unit(test_engine_report
     test_report_link_steps.cpp
     test_report_section.cpp
     test_report_tables.cpp
+    test_report_stats_lists.cpp
 )
+# OpenSWMM 6.0 takes openswmm-legacy's dynamic-wave variable steps; the [INFLOWS] Mfactor column
+# converts a MASS rate only (legacy inflow_readExtInflow).
+add_gtest_unit(test_engine_dw_variable_step_parity test_dw_variable_step_parity.cpp)
 add_gtest_unit(test_engine_ard
     test_ard_transport.cpp
     test_ard_dispersion.cpp
@@ -597,6 +601,8 @@ target_compile_definitions(test_engine_exfiltration PRIVATE
 )
 # Issue #14: [TEMPERATURE] INTERPOLATION LEGACY|CONTINUOUS of a climate file's daily extremes.
 add_gtest_unit(test_engine_temp_interpolation test_temp_interpolation.cpp)
+add_gtest_unit(test_engine_pollut_inflow_concen test_pollut_inflow_concen.cpp)
+add_gtest_unit(test_engine_report_wide_numbers test_report_wide_numbers.cpp)
 # Presence guard: fails (does not skip) if any manufactured benchmark
 # reference.csv is missing or truncated, so the data-driven benchmark tests'
 # GTEST_SKIP()-on-missing fallback cannot silently drop coverage in CI.
@@ -1394,11 +1400,11 @@ if(OPENSWMM_BUILD_2D)
     add_gtest_unit(test_engine_surface_aquifer_receiving test_surface_aquifer_receiving.cpp)
     target_compile_definitions(test_engine_surface_aquifer_receiving PRIVATE OPENSWMM_R2_OUT="${PROJECT_SOURCE_DIR}/tests/verification/surface_r2_2026-10-05/models")
     # AQUIFER_2D_ONE_RESULT_HASHES: the final-state hashes of the 2D-only run
-    # (Aquifer2D.TwoDimensionalOnlyRunIsOneResultOnEveryPlatform), CLOSED_FORM then SIGMA, taken on
-    # arm64 macOS; every CI platform must reproduce them.
+    # (Aquifer2D.TwoDimensionalOnlyRunIsOneResultOnEveryPlatform), CLOSED_FORM, SIGMA, then
+    # the surface alone with Coriolis, taken on arm64 macOS; every CI platform must reproduce them.
     target_compile_definitions(test_engine_2d_aquifer PRIVATE
         OPENSWMM_AQUIFER_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output"
-        AQUIFER_2D_ONE_RESULT_HASHES="ebb2198c34471ed4 31fe3d7535682068 ")
+        AQUIFER_2D_ONE_RESULT_HASHES="ebb2198c34471ed4 31fe3d7535682068 9b98b20c8a771d4c ")
     # T7.1 (2026-09-20) — the transported tuple INSIDE the two-zone kernel:
     # the gate-6 conservation stub on tri / quad / mixed meshes, the surface
     # seam in both directions, ET up-concentration, and the groundwater row
@@ -1480,6 +1486,12 @@ add_gtest_unit(test_engine_dw_tpa test_dw_tpa.cpp)
 add_gtest_unit(test_engine_tpa_continuity test_tpa_continuity.cpp)
 # Preissmann slot area monotonic in head under SURCHARGE_METHOD SLOT (code review CON-18, #171).
 add_gtest_unit(test_engine_dw_slot_area_monotonic test_dw_slot_area_monotonic.cpp)
+# SLOT routing continuity when a bore front carries nodes across the crown (#225).
+add_gtest_unit(test_engine_dw_slot_rapid_fill test_dw_slot_rapid_fill.cpp)
+# A capture node's overflow returns through its own inlets, as in EPA SWMM 5.2.4 (#32).
+add_gtest_unit(test_engine_inlet_backflow_ratio test_inlet_backflow_ratio.cpp)
+# A street inlet's sewer node rises above the street under dynamic wave (#32, EPA dae725b1).
+add_gtest_unit(test_engine_inlet_submergence test_inlet_submergence.cpp)
 # Analytic scheme gates: exact lake-at-rest over a slope break AND while
 # pressurized, Ritter (dry) and Stoker (wet) dam break vs. the closed-form
 # solutions incl. shock SPEED, and mass conservation to machine precision over
@@ -1509,6 +1521,8 @@ target_compile_definitions(test_engine_fv_integration PRIVATE
     OPENSWMM_FV_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/regression/data"
     OPENSWMM_FV_UNIT_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data"
     OPENSWMM_FV_TEST_OUT_DIR="${PROJECT_SOURCE_DIR}/tests/output")
+# A filled FV pipe chain keeps the friction head drop across its junctions (#224).
+add_gtest_unit(test_engine_fv_rapid_fill_head_drop test_fv_rapid_fill_head_drop.cpp)
 
 # [OPTIONS] DW_BACKEND for FLOW_ROUTING DYNWAVE: tokens, default, options API, round trip,
 # OPENSWMM_DW_BACKEND override, the one fallback warning and byte-identical results.
@@ -1623,8 +1637,8 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(test_engine_xsect_masonry_tables_generated PROPERTIES LABELS "unit")
 endif()
 
-# Portable exp/expm1/log/log1p/pow/cbrt/hypot: reference cases, Annex F specials, a libm sweep and the
-# cross-platform hash; the generator's check mode keeps the tables and the cases current.
+# Portable exp/expm1/log/log1p/pow/cbrt/hypot/sin/cos: reference cases, Annex F specials, a libm
+# sweep and the cross-platform hash; the generator's check mode keeps the tables and the cases current.
 add_gtest_unit(test_engine_portable_math test_portable_math.cpp)
 target_compile_definitions(test_engine_portable_math PRIVATE
     PORTABLE_MATH_DATA_DIR="${PROJECT_SOURCE_DIR}/tests/unit/engine/data/portable_math"
@@ -1633,7 +1647,9 @@ target_compile_definitions(test_engine_portable_math PRIVATE
     PORTABLE_MATH_HASH_LOG=0xf10d05d12d0cf29dULL
     PORTABLE_MATH_HASH_LOG1P=0x9adfb14cd9294b36ULL PORTABLE_MATH_HASH_POW=0x27b3c2f7ec7604abULL
     PORTABLE_MATH_HASH_INPUTS2=0x0eb56c5ad1c5298cULL PORTABLE_MATH_HASH_CBRT=0xd3dc001392856109ULL
-    PORTABLE_MATH_HASH_HYPOT=0x0f574b799ea8f0aeULL)
+    PORTABLE_MATH_HASH_HYPOT=0x0f574b799ea8f0aeULL
+    PORTABLE_MATH_HASH_INPUTS3=0xac58e360a6ed3b88ULL PORTABLE_MATH_HASH_SIN=0x4636f330c5fd6f1fULL
+    PORTABLE_MATH_HASH_COS=0x9ee82e82b03dfc19ULL)
 if(Python3_Interpreter_FOUND)
     add_test(NAME test_engine_portable_math_generated
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/gen_portable_math_tables.py --check)

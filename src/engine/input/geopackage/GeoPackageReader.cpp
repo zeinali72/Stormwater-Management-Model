@@ -640,6 +640,8 @@ static void read_options(sqlite3* db, SimulationContext& ctx, const std::string&
             ctx.options.rpt_continuity = (val == "YES");
         else if (key == "RPT_FLOWSTATS")
             ctx.options.rpt_flowstats = (val == "YES");
+        else if (key == "RPT_STATS_COUNT")
+            ctx.options.rpt_stats_count = val == "ALL" ? 0 : std::max(0, std::atoi(val.c_str()));
         else if (key == "RPT_CONTROLS")
             ctx.options.rpt_controls = (val == "YES");
         else if (key == "RPT_AVERAGES")
@@ -1492,6 +1494,7 @@ static void read_pollutants(sqlite3* db, SimulationContext& ctx, const std::stri
     const bool hasIi = column_exists(db, "pollutants", "ii_conc");
     const bool hasDwf = column_exists(db, "pollutants", "dwf_conc");
     const bool hasInit = column_exists(db, "pollutants", "init_conc");
+    const bool hasInflow = column_exists(db, "pollutants", "inflow_conc"); // #29
     std::string sql = "SELECT pollutant_id, units, rain_conc, gw_conc, decay_coeff, "
                       "snow_only, co_pollutant, co_fraction";
     if (hasIi)
@@ -1500,6 +1503,8 @@ static void read_pollutants(sqlite3* db, SimulationContext& ctx, const std::stri
         sql += ", dwf_conc";
     if (hasInit)
         sql += ", init_conc";
+    if (hasInflow)
+        sql += ", inflow_conc";
     sql += " FROM pollutants WHERE simulation_id = ?";
     auto stmt = prepare(db, sql);
     bind_text(stmt.get(), 1, sim_id);
@@ -1531,6 +1536,7 @@ static void read_pollutants(sqlite3* db, SimulationContext& ctx, const std::stri
         grow(ctx.pollutants.c_gw);
         grow(ctx.pollutants.c_rdii);
         grow(ctx.pollutants.c_dwf);
+        grow(ctx.pollutants.c_inflow);
         grow(ctx.pollutants.init_conc);
         grow(ctx.pollutants.k_decay);
         grow(ctx.pollutants.snow_only);
@@ -1570,6 +1576,8 @@ static void read_pollutants(sqlite3* db, SimulationContext& ctx, const std::stri
             ctx.pollutants.c_dwf[idx] = column_double(stmt.get(), c++);
         if (hasInit)
             ctx.pollutants.init_conc[idx] = column_double(stmt.get(), c++);
+        if (hasInflow)
+            ctx.pollutants.c_inflow[idx] = column_double(stmt.get(), c++);
     }
 }
 

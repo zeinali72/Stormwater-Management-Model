@@ -153,9 +153,6 @@
 #define w_WINDSPEED "WINDSPEED"
 #define w_SNOWMELT "SNOWMELT"
 #define w_ADC "ADC"
-#define w_INTERPOLATION "INTERPOLATION"
-#define w_LEGACY "LEGACY"
-#define w_CONTINUOUS "CONTINUOUS"
 #define w_PLOWABLE "PLOWABLE"
 
 // Evaporation Data Options
@@ -338,6 +335,7 @@
 #define w_FLOWSTATS "FLOWSTATS"
 #define w_CONTROLS "CONTROL"
 #define w_NODESTATS "NODESTATS"
+#define w_STATS_COUNT "STATS_COUNT"
 #define w_AVERAGES "AVERAGES"
 
 // Interface File Types

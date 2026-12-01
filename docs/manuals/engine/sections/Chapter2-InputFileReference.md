@@ -216,6 +216,7 @@ These keys are read only under FLOW_ROUTING FV; under any other routing model th
 | FV_COMPACTION | YES / NO / FALSE / 0 / OFF | YES | Skips dry, inactive parts of the network; results-transparent by contract. Hydraulics §8.5.9. |
 | FV_LTS | YES / NO / FALSE / 0 / OFF | YES | Local time stepping: stiff cells substep at their own power-of-two tier; NO forces one global substep. Hydraulics §8.5.6. |
 | FV_LTS_MAX_TIERS | number | 6 | Cap on the local-time-stepping tier spread; 6 allows a 64-fold spread, and the hard ceiling is 8. Hydraulics §8.5.6. |
+| FV_LTS_CROWN_TIER | YES / NO | YES | Read only when FV_LTS is on. A closed pipe cell that crosses up into its Preissmann slot steps at the network's base step for the next 8 re-tiers, so its repeated crossings overshoot no more than they would under global stepping; NO keeps the coarser tier of its free-surface speed. A model whose cells never cross their crowns is unaffected. Hydraulics §8.9. |
 | FV_NODE_FEEDBACK_DT | YES / NO / FALSE / 0 / OFF | NO | Bounds the explicit step by the algebraic-junction feedback limit at pressurised junctions; removes oscillation at 10 to 14 times the wall cost. Hydraulics §8.6.1. |
 | FV_CFL_CENSUS_INTERVAL | number | 1 | Substeps between full Courant censuses; 1 recomputes every substep. Hydraulics §8.5.5. |
 | FV_BACKEND | CPU / AUTO / OMP / CUDA / HIP / SYCL | AUTO | Where the substep loop runs. CPU and AUTO use the built-in solver. OMP, CUDA, HIP and SYCL name a Kokkos plugin: the loop then steps globally with every cell active and holds structure and boundary flows over the routing step, whatever FV_LTS, FV_COMPACTION and FV_STRUCTURE_COUPLING say. A model outside the plugin's scope, or a plugin or device that is absent, runs on the CPU solver with a notice. The OPENSWMM_FV_BACKEND environment variable overrides the key. Hydraulics §8.9.1. |
@@ -285,6 +286,7 @@ CONTINUITY        YES / NO
 FLOWSTATS        YES / NO
 CONTROLS            YES / NO
 LINK_STEPS        YES / NO
+STATS_COUNT      ALL / n
 SUBCATCHMENTS    ALL / NONE / &lt;list of subcatchment names&gt;
 NODES                ALL / NONE / &lt;list of node names&gt;
 LINKS                ALL / NONE / &lt;list of link names&gt;
@@ -296,6 +298,7 @@ CONTINUITY specifies if continuity checks should be reported or not. The default
 FLOWSTATS specifies whether summary flow statistics should be reported or not. The default is YES.
 CONTROLS specifies whether all control actions taken during a simulation should be listed or not. The default is NO.
 LINK_STEPS (OpenSWMM extension) adds a Conduit Time Step Summary table: for each reported conduit, the minimum, time-weighted average and maximum local time step, the percent of time spent in each of five step ranges below the routing step ((RS/2, RS], (RS/4, RS/2], ..., up to RS/16), and the percent of routing steps in which both end nodes converged. Under DYNWAVE the step is the CFL step each conduit allows (Courant factor applied, capped at the routing step); all conduits still advance at the global step, and dry conduits are not sampled. Under FV it is the local time step each conduit actually took (its finest cell under local time stepping, otherwise the global substep), and the convergence column is blank because the scheme is explicit. Other routing methods print "Not available". The default is NO; the key is not written when exporting to SWMM 5.
+STATS_COUNT (OpenSWMM extension, in openswmm-legacy and OpenSWMM 6.0) caps how many elements each of the four routing accuracy lists names (Highest Continuity Errors, Time-Step Critical Elements, Highest Flow Instability Indexes and Most Frequent Nonconverging Nodes). The default, ALL, lists every element whose value passes SWMM 5's threshold; a whole number n of 1 or more lists the n largest, and 5 reproduces SWMM 5's lists. Any other value is ERROR 211. EPA SWMM 5 does not know the line, and a file written for it omits the line.
 SUBCATCHMENTS gives a list of subcatchments whose results are to be reported. The default is NONE.
 NODES gives a list of nodes whose results are to be reported. The default is NONE.
 LINKS gives a list of links whose results are to be reported. The default is NONE.
@@ -444,7 +447,6 @@ Specifies daily air temperatures, monthly wind speed, and various snowmelt param
 Formats:
 TIMESERIES    Tseries
 FILE    Fname (Start) (Units)
-INTERPOLATION    LEGACY / CONTINUOUS
 WINDSPEED     MONTHLY s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12
 WINDSPEED    FILE
 SNOWMELT         Stemp  ATIwt  RNM  Elev  Lat  DTLong
@@ -473,7 +475,7 @@ Remarks:
 Use the TIMESERIES line to read air temperature from a time series or the FILE line to read it from an external Climate file. Climate files are discussed in @ref engine_manual_ch3_files. If neither format is used, then air temperature remains constant at 70 degrees F.
 Enclose the Climate file name in double quotes if it contains spaces and include its full path if it resides in a different directory than the SWMM input file.
 Temperatures supplied from NOAA's latest Climate Data Online GHCN files should have their units (C or F) specified. Older versions of these files listed temperatures in tenths of a degree C (C10). An asterisk can be entered for the Start date if it defaults to the beginning of the file.
-The INTERPOLATION line selects how a Climate file's daily maximum and minimum become the temperature at each time step. LEGACY (the default) is the SWMM 5 scheme: the minimum at sunrise, the maximum three hours before sunset, and sinusoids between them that end each night at the current day's minimum and restart at midnight from the next day's, so consecutive days with different minima meet with a step at midnight. CONTINUOUS follows the three periods described in the Hydrology Reference: from the previous day's maximum to the current minimum, from the minimum to the maximum, and from the maximum to the next day's minimum at its sunrise, each a half-cosine, so the temperature is continuous across midnight and always lies between the two extremes it joins. CONTINUOUS reads one day ahead in the Climate file. The line has no effect on temperatures taken from a time series.
+A Climate file's daily maximum and minimum become the temperature at each time step as the Hydrology Reference describes: the minimum occurs at sunrise and the maximum three hours before sunset, and between each pair of consecutive extremes, from the previous day's maximum to the current minimum, from the minimum to the maximum, and from the maximum to the next day's minimum at its sunrise, the temperature follows a half-cosine, so it is continuous across midnight and always lies between the two extremes it joins. The next day's minimum is read one day ahead in the Climate file; on the last day of the file the night ends at that day's own minimum. (EPA SWMM 5 ends each night at the current day's minimum and restarts at midnight from the next day's, a step whenever consecutive minima differ.) Temperatures taken from a time series are used as given.
 Wind speed can be specified either by monthly average values or by the same Climate file used for air temperature. If neither option appears, then wind speed is assumed to be 0.
 Separate Areal Depletion Curves (ADC) can be defined for impervious and pervious subareas. The ADC parameters will default to 1.0 (meaning no depletion) if no data are supplied for a particular type of subarea.
 
@@ -1466,7 +1468,7 @@ Tcrown     distance from street’s curb to its crown (ft or m)
 Hcurb     curb height (ft or m)
 Sx     street cross slope (%)
 nRoad     Manning’s roughness coefficient (n) of the road surface
-a     gutter depression height (in or mm) (default = 0)
+a     gutter depression height (ft or m) (default = 0)
 W     depressed gutter width (ft or m) (default = 0)
 Sides     1 for single sided street or 2 for two-sided street (default = 2)
 Tback     street backing width (ft or m) (default = 0)
@@ -1544,7 +1546,7 @@ Node     name of the sewer node receiving flow captured by the inlet.
 Number     number of replicate inlets placed on each side of the street.
 %Clogged     degree to which inlet capacity is reduced due to clogging (%).
 Qmax     maximum flow that the inlet can capture (flow units).
-aLocal     height of local gutter depression (in or mm).
+aLocal     height of local gutter depression (ft or m).
 wLocal     width of local gutter depression (ft or m).
 Placement     AUTOMATIC, ON_GRADE, or ON_SAG.
 
@@ -1613,7 +1615,7 @@ Purpose:
 Identifies the pollutants being analyzed.
 
 Format:
-Name Units Crain Cgw Cii Kd (Sflag CoPoll CoFract Cdwf Cinit)
+Name Units Crain Cgw Cii Kd (Sflag CoPoll CoFract Cdwf Cinit (Mwt Cinflow))
 
 Parameters:
 Name    name assigned to a pollutant.
@@ -1627,11 +1629,14 @@ CoPoll    name of a co-pollutant (default is no co-pollutant designated by a *).
 CoFract    fraction of the co-pollutant’s concentration (default is 0).
 Cdwf     pollutant concentration in dry weather flow (default is 0).
 Cinit     pollutant concentration throughout the conveyance system at the start of the simulation (default is 0).
+Mwt    (OpenSWMM extension) molecular weight of the pollutant, used by the reaction module's unit conversions (default is 1). openswmm-legacy and EPA SWMM 5 read past this column.
+Cinflow    (OpenSWMM extension, in openswmm-legacy and OpenSWMM 6.0) default pollutant concentration of direct inflows: every FLOW inflow in the [INFLOWS] section carries it unless the node has its own CONCEN or MASS row for the pollutant (default is 0).
 Remarks:
 FLOW  is a reserved word and cannot be used to name a pollutant.
 Parameters Sflag through Cinit can be omitted if they assume their default values. If there is no co-pollutant but non-default values for Cdwf or Cinit, then enter an asterisk (*) for the co-pollutant name.
 When pollutant X has a co-pollutant Y, it means that fraction CoFract of pollutant Y’s runoff concentration is added to pollutant X’s runoff concentration when wash off from a subcatchment is computed.
 The dry weather flow concentration can be overridden for any specific node of the conveyance system by editing the node’s Inflows property (see the [INFLOWS] section). 
+Cinflow does for direct inflows what Cdwf does for dry weather flow: it is applied at every node whose [INFLOWS] FLOW inflow has no CONCEN or MASS row for the pollutant, and a node's own row replaces it there, including an explicit row of zero. Both openswmm-legacy and OpenSWMM 6.0 read it; EPA SWMM 5 ignores the two extra columns, so a file that uses them still runs there, without the default inflow load. Mwt must be present (1 if unused) when Cinflow is given, since the columns are positional.
 ### Section: [LANDUSES] {#engine_manual_sect_LANDUSES}
 
 Purpose:
@@ -1811,7 +1816,7 @@ Node    name of the node where external inflow enters.
 Pollut    name of a pollutant.
 Tseries    name of a time series in the [TIMESERIES] section describing how external flow or pollutant loading varies with time.
 Type    CONCEN if pollutant inflow is described as a concentration, MASS if it is described as a mass flow rate (default is CONCEN). 
-Mfactor    the factor that converts the inflow’s mass flow rate units into the project’s mass units per second, where the project’s mass units are those specified for the pollutant in the [POLLUTANTS] section (default is 1.0 - see example below).
+Mfactor    the factor that converts the inflow’s mass flow rate units into the project’s mass units per second, where the project’s mass units are those specified for the pollutant in the [POLLUTANTS] section (default is 1.0 - see example below). It is used only when Type is MASS; a FLOW or CONCEN inflow ignores it, so scale those with Sfactor.
 Sfactor    a scaling factor that multiplies the recorded time series values (default is 1.0).
 Base    a constant baseline value added to the time series value (default is 0.0).
 Pat    name of an optional time pattern in the [PATTERNS] section used to adjust the baseline value on a periodic basis.

@@ -21,6 +21,7 @@
 #include "2d/gpu/KokkosSweKernels.hpp"
 #include "2d/mesh/MeshBuilder.hpp"
 #include "2d/solver/ExplicitInertialSolver.hpp"
+#include "2d/solver/SurfaceFluxCalculator.hpp"
 #include "2d/solver/InertialKernels.hpp"
 #include <bit>
 #include <cmath>
@@ -588,6 +589,7 @@ void marcher() {
                     for (double end : {.93282250995272253, 1.8656450199054451, 2.0}) {
                         cpu.advance(t, end);
                         kk.advance(t, end);
+                        kk.ensureHost(ISurfaceSolver::kHostAll);
                         std::cout << "step smoothing_ref=" << reference_step << " tiers=" << tiers
                                   << " case=" << scenario << " end=" << end
                                   << " cpu=" << cpu.last_num_steps()
@@ -721,6 +723,7 @@ void modeParity(Momentum2D mode, const char* name, int order = 1) {
                         }
                         cpu.advance(t, end);
                         kk.advance(t, end);
+                        kk.ensureHost(ISurfaceSolver::kHostAll);
                         const std::string tag =
                             std::string(name) + " shape=" + std::to_string(shape) +
                             (vfr ? " VFR" : " FLAT") + " tiers=" + std::to_string(tiers) +
@@ -929,6 +932,7 @@ void speciesParity(Momentum2D mode, const char* name, int order = 1, int groundw
                         }
                         cpu.advance(t, end);
                         kk.advance(t, end);
+                        kk.ensureHost(ISurfaceSolver::kHostAll);
                         const std::string tag =
                             std::string(name) + " rows shape=" + std::to_string(shape) +
                             (vfr ? " VFR" : " FLAT") + " tiers=" + std::to_string(tiers) +
@@ -1037,6 +1041,7 @@ void speciesExchange() {
                     for (double end : {.37, .91}) {
                         cpu.advance(t, end);
                         kk.advance(t, end);
+                        kk.ensureHost(ISurfaceSolver::kHostAll);
                         const std::string tag =
                             std::string("exchange rows mode=") +
                             std::to_string(static_cast<int>(mode)) +
@@ -1236,6 +1241,7 @@ void reactionStage() {
                 stage.reactions = c.reactions ? &cb.reactions : nullptr;
                 cpu.advance(t, end);
                 kk.advance(t, end);
+                kk.ensureHost(ISurfaceSolver::kHostAll);
                 hostStage(ca, m, a, oa, dt);
                 const std::string tag = std::string("reaction stage ") + c.name +
                                         " mode=" + std::to_string(static_cast<int>(mode)) + " ";
@@ -1354,6 +1360,7 @@ void physicsParity() {
                     for (double end : {.93282250995272253, 1.8656450199054451, 2.5}) {
                         cpu.advance(t, end);
                         kk.advance(t, end);
+                        kk.ensureHost(ISurfaceSolver::kHostAll);
                         const std::string tag =
                             std::string("physics ") + labels[physics] +
                             " order=" + std::to_string(order) + " shape=" + std::to_string(shape) +
@@ -1422,6 +1429,7 @@ void wallDragOrder() {
         for (double end : {.4, .9, 1.5}) {
             cpu.advance(t, end);
             kk.advance(t, end);
+            kk.ensureHost(ISurfaceSolver::kHostAll);
             require(cpu.last_num_steps() == kk.last_num_steps(), "wall drag order steps");
             exact(b.volume, a.volume, "wall drag order volume");
             require(cpu.publishMomentumVelocity() && kk.publishMomentumVelocity(),
@@ -1485,6 +1493,7 @@ void boundaries() {
                     const double end = t + .37;
                     cpu.advance(t, end);
                     kk.advance(t, end);
+                    kk.ensureHost(ISurfaceSolver::kHostAll);
                     compare(b.volume, a.volume, "boundary storage", 2e-9);
                     compare(b.edge_flux, a.edge_flux, "boundary flux", 2e-9);
                     double incoming = 0, outgoing = 0;
@@ -1545,18 +1554,21 @@ void boundaryReversal() {
     bc.edge_bc_flow[slot] = .02;
     Access::boundarySubstep(kk, .1);
     Access::publish(kk, .2);
+    kk.ensureHost(ISurfaceSolver::kHostAll);
     const double expected = .002 * m.edge_length[slot];
     near(s.boundary_in_applied[0], expected, "reversal inflow");
     near(s.boundary_out_applied[0], expected, "reversal outflow");
     near(s.edge_flux[slot], 0, "reversal mean flux");
     near(sum(s.volume), initial, "reversal storage");
     Access::publish(kk, .2);
+    kk.ensureHost(ISurfaceSolver::kHostAll);
     near(s.boundary_in_applied[0], expected, "no repeated inflow publication");
     near(s.boundary_out_applied[0], expected, "no repeated outflow publication");
     const double available = s.volume[0];
     bc.edge_bc_flow[slot] = 1000.;
     Access::boundarySubstep(kk, .1);
     Access::publish(kk, .1);
+    kk.ensureHost(ISurfaceSolver::kHostAll);
     near(s.volume[0], 0, "boundary availability floor");
     near(s.boundary_out_applied[0], expected + available, "clamped applied boundary outflow");
     require(-s.boundary_requested[0] > s.boundary_out_applied[0],
@@ -1616,6 +1628,7 @@ void nodeExchange() {
                 for (double end : {.37, .91}) {
                     cpu.advance(t, end);
                     kk.advance(t, end);
+                    kk.ensureHost(ISurfaceSolver::kHostAll);
                     compare(b.volume, a.volume, "node exchange storage", 2e-9);
                     compare(kk.last_coupling_exchange(), cpu.last_coupling_exchange(),
                             "node exchange ledger", 2e-9);
@@ -1820,10 +1833,12 @@ void sweRangeRefusal() {
     gpu::ExplicitKokkosSurfaceSolver kk;
     kk.initialize(m, s, o);
     kk.advance(0.0, 0.5);
+    kk.ensureHost(ISurfaceSolver::kHostAll);
     KA::poisonMomentum(kk, 3);
     std::string message;
     try {
         kk.advance(0.5, 1.0);
+        kk.ensureHost(ISurfaceSolver::kHostAll);
     } catch (const std::runtime_error& e) {
         message = e.what();
     }
@@ -1832,6 +1847,187 @@ void sweRangeRefusal() {
     const int cell = std::stoi(message.substr(prefix.size()));
     require(cell >= 0 && cell < m.n_cells(), "refusal names a cell of the mesh");
     std::cout << "FULL_SWE range refusal (cell " << cell << ") PASS\n";
+}
+/**
+ * @brief The 30 s refresh on the device (plan S5) carries the host's bits.
+ *
+ * Two Kokkos marchers run the same windows on a 5 x 5 mesh with rain, infiltration, evaporation
+ * and a SPECIFIED_STAGE boundary, for each momentum equation, with triangles and with mixed quads,
+ * flat and VFR. One saves its span start and refreshes on the device; the other is drained after
+ * each window and refreshed with the host functions (computeCellContinuity, computeFaceVelocity
+ * or the published momentum velocity, update_statistics). The continuity residual, the velocity,
+ * the span start and every statistics envelope must agree bit for bit over two windows.
+ */
+void statisticsRefresh() {
+    for (auto mode : {Momentum2D::LOCAL_INERTIAL, Momentum2D::DIFFUSIVE_WAVE, Momentum2D::FULL_SWE})
+        for (int shape : {0, 2})
+            for (bool vfr : {false, true}) {
+                auto m = mesh(5, shape, false, vfr);
+                const int nt = m.n_cells();
+                auto a = state(m, .05), b = a;
+                auto o = options(2);
+                o.momentum = mode;
+                if (vfr) {
+                    o.cell_closure = CellClosure2D::VFR;
+                    o.face_reconstruction = FaceDepth2D::VFR_FACE;
+                }
+                BoundaryData ba;
+                ba.resize(nt * kMaxCellVerts);
+                for (int i = 0; i < nt; ++i)
+                    for (int e = 0; e < m.cell_vertex_count(i); ++e)
+                        if (m.cell_neighbour(i, e) < 0) {
+                            const int slot = MeshData::slot(i, e);
+                            ba.edge_bc_type[slot] =
+                                static_cast<int8_t>(BoundaryType::SPECIFIED_STAGE);
+                            ba.edge_bed_slope[slot] = .001;
+                            ba.edge_bc_head[slot] = .3;
+                        }
+                auto bb = ba;
+                a.boundary = &ba;
+                b.boundary = &bb;
+                for (int i = 0; i < nt; ++i) {
+                    a.rainfall[i] = b.rainfall[i] = 1e-5;
+                    a.infil_rate[i] = b.infil_rate[i] = 2e-5;
+                    a.evap_rate[i] = b.evap_rate[i] = 1e-6;
+                }
+                gpu::ExplicitKokkosSurfaceSolver device_side, host_side;
+                device_side.initialize(m, a, o);
+                host_side.initialize(m, b, o);
+                const std::string tag =
+                    std::string(mode == Momentum2D::FULL_SWE         ? "FULL_SWE"
+                                : mode == Momentum2D::DIFFUSIVE_WAVE ? "DIFFUSIVE_WAVE"
+                                                                     : "LOCAL_INERTIAL") +
+                    " shape=" + std::to_string(shape) + (vfr ? " VFR " : " FLAT ");
+                double t = 0;
+                for (double end : {.4, .8}) {
+                    const double dt = end - t;
+                    require(device_side.saveStateOnDevice(), (tag + "device save_state").c_str());
+                    // The host path as the router runs it: pull, compute, hand the results back,
+                    // so the next pull does not bring the device's stale copies over them.
+                    host_side.ensureHost(ISurfaceSolver::kHostAll);
+                    b.save_state();
+                    host_side.ledgersChangedOnHost(ISurfaceSolver::kHostSpanStart);
+                    device_side.advance(t, end);
+                    host_side.advance(t, end);
+                    require(device_side.refreshStatisticsOnDevice(dt, dt),
+                            (tag + "device refresh").c_str());
+                    host_side.ensureHost(ISurfaceSolver::kHostAll);
+                    computeCellContinuity(m, b, o, dt);
+                    if (!(mode == Momentum2D::FULL_SWE && host_side.publishMomentumVelocity()))
+                        computeFaceVelocity(m, b, o);
+                    b.update_statistics(m.tri_area, dt);
+                    host_side.ledgersChangedOnHost(ISurfaceSolver::kHostStats |
+                                                   ISurfaceSolver::kHostVelocity);
+                    device_side.ensureHost(ISurfaceSolver::kHostAll);
+                    exact(a.old_volume, b.old_volume, tag + "span start volume");
+                    exact(a.old_depth, b.old_depth, tag + "span start depth");
+                    exact(a.cell_continuity_err, b.cell_continuity_err,
+                          tag + "continuity residual");
+                    exact(a.face_vx, b.face_vx, tag + "velocity x");
+                    exact(a.face_vy, b.face_vy, tag + "velocity y");
+                    exact(a.stat_max_depth, b.stat_max_depth, tag + "max depth");
+                    exact(a.stat_max_velocity, b.stat_max_velocity, tag + "max velocity");
+                    exact(a.stat_max_cont_err, b.stat_max_cont_err, tag + "max continuity error");
+                    exact(a.stat_cum_volume, b.stat_cum_volume, tag + "cumulative volume");
+                    exact(a.stat_max_head, b.stat_max_head, tag + "max head");
+                    exact(a.stat_min_head, b.stat_min_head, tag + "min head");
+                    exact(a.stat_depth_time, b.stat_depth_time, tag + "depth time");
+                    exact(a.stat_vx_time, b.stat_vx_time, tag + "vx time");
+                    exact(a.stat_vy_time, b.stat_vy_time, tag + "vy time");
+                    exact(a.stat_time_max_depth, b.stat_time_max_depth, tag + "time of max depth");
+                    exact(a.stat_time_max_velocity, b.stat_time_max_velocity,
+                          tag + "time of max velocity");
+                    exact(a.stat_peak_vx, b.stat_peak_vx, tag + "peak vx");
+                    exact(a.stat_peak_vy, b.stat_peak_vy, tag + "peak vy");
+                    require(a.stat_elapsed == b.stat_elapsed, (tag + "stat_elapsed").c_str());
+                    t = end;
+                }
+                double moved = 0;
+                for (int i = 0; i < nt; ++i)
+                    moved += std::abs(a.cell_continuity_err[i]) + std::abs(a.stat_max_depth[i]);
+                require(moved > 0.0, (tag + "the refresh saw water").c_str());
+                std::cout << "Statistics refresh on the device " << tag << "PASS\n";
+            }
+}
+/**
+ * @brief The device fold of the applied ledgers (plan S3) forms the router's block partials.
+ *
+ * Two Kokkos marchers run one rain, infiltration and evaporation window on a 46 x 46 mesh (4,232
+ * cells, two fold blocks) with the last cell pinned and a host-written coupling volume there, as
+ * the outfall exchange leaves between windows. The first is drained as a direct driver sees it
+ * (ensureHost: the applied depths and volumes land in the state arrays); the second is bound to
+ * router-style ledgers and folded. The fold's infiltration and storage partials must equal the
+ * host's block sums of the drained arrays bit for bit, the bound cumulative arrays must hold the
+ * drained values (the host-written coupling included), and the evaporation totals must agree.
+ */
+void ledgerFold() {
+    auto m = mesh(46);
+    const int nt = m.n_cells();
+    auto a = state(m, 0.05), b = a;
+    for (int i = 0; i < nt; ++i) {
+        a.rainfall[i] = b.rainfall[i] = 1e-5;
+        a.infil_rate[i] = b.infil_rate[i] = 2e-5;
+        a.evap_rate[i] = b.evap_rate[i] = 1e-6;
+    }
+    auto o = options(2);
+    gpu::ExplicitKokkosSurfaceSolver drained, folded;
+    drained.initialize(m, a, o);
+    folded.initialize(m, b, o);
+    const std::vector<int> pinned{nt - 1};
+    drained.pinExternalSourceCells(pinned);
+    folded.pinExternalSourceCells(pinned);
+    std::vector<double> infil_cum(static_cast<std::size_t>(nt), 0.0),
+        infil_since = infil_cum, coupling_cum = infil_cum, recharge;
+    std::vector<int> cell_subcatch;
+    ISurfaceSolver::LedgerBindings ledgers;
+    ledgers.infil_cumulative = &infil_cum;
+    ledgers.infil_applied_since = &infil_since;
+    ledgers.coupling_cumulative = &coupling_cum;
+    ledgers.subcatch_recharge = &recharge;
+    ledgers.cell_subcatch = &cell_subcatch;
+    folded.bindLedgers(ledgers);
+    a.coupling_applied[nt - 1] = b.coupling_applied[nt - 1] = 0.25;
+    drained.advance(0, 1.0);
+    drained.ensureHost(ISurfaceSolver::kHostAll);
+    folded.advance(0, 1.0);
+    const int block = ISurfaceSolver::kLedgerBlock;
+    const int nblocks = (nt + block - 1) / block;
+    require(nblocks == 2, "two fold blocks");
+    std::vector<double> partials(static_cast<std::size_t>(4 * nblocks), 0.0);
+    ISurfaceSolver::LedgerFold fold;
+    fold.block_partials = partials.data();
+    fold.nblocks = nblocks;
+    fold.infiltration = true;
+    require(folded.foldLedgers(fold), "the Kokkos marcher folds its ledgers");
+    folded.ensureHost(ISurfaceSolver::kHostAll);
+    for (int blk = 0; blk < nblocks; ++blk) {
+        double infil = 0.0, storage = 0.0;
+        const int stop = (blk + 1) * block < nt ? (blk + 1) * block : nt;
+        for (int i = blk * block; i < stop; ++i) {
+            if (a.infil_applied[i] != 0.0)
+                infil += a.infil_applied[i] * m.tri_area[i];
+            storage += a.volume[i];
+        }
+        require(partials[4 * blk + 1] == infil, "fold infiltration partial bits");
+        require(partials[4 * blk + 2] == storage, "fold storage partial bits");
+    }
+    require(partials[1] > 0.0 && partials[5] > 0.0, "the fold booked infiltration in both blocks");
+    exact(infil_cum, a.infil_applied, "fold cumulative infiltration ");
+    exact(infil_since, a.infil_applied, "fold infiltration memory ");
+    exact(coupling_cum, a.coupling_applied, "fold cumulative coupling ");
+    require(coupling_cum[nt - 1] != 0.0 && b.coupling_applied[nt - 1] == 0.0,
+            "the fold consumed the host-written coupling at the pinned cell");
+    require(a.evap_loss_total > 0.0, "evaporation applied");
+    near(b.evap_loss_total, a.evap_loss_total, "fold evaporation", 1e-13);
+    // A second window adds where the drained arrays add; the mirrors go on from where they were.
+    drained.advance(1.0, 2.0);
+    drained.ensureHost(ISurfaceSolver::kHostAll);
+    folded.advance(1.0, 2.0);
+    require(folded.foldLedgers(fold), "the second fold");
+    folded.ensureHost(ISurfaceSolver::kHostAll);
+    exact(infil_cum, a.infil_applied, "second fold cumulative infiltration ");
+    exact(coupling_cum, a.coupling_applied, "second fold cumulative coupling ");
+    std::cout << "Ledger fold (two blocks, pinned host coupling) PASS\n";
 }
 /**
  * @brief An arbitrary volume edit reaches the device although some cells are pinned.
@@ -1855,11 +2051,13 @@ void pinnedResync() {
     device_solver.pinExternalSourceCells(pinned);
     cpu.advance(0, 1);
     device_solver.advance(0, 1);
+    device_solver.ensureHost(ISurfaceSolver::kHostAll);
     a.volume[0] = b.volume[0] = 1.0;
     cpu.resyncFromVolumes(1);
     device_solver.resyncFromVolumes(1);
     cpu.advance(1, 2);
     device_solver.advance(1, 2);
+    device_solver.ensureHost(ISurfaceSolver::kHostAll);
     near(sum(a.volume), 1.0, "CPU resync with pins conservation");
     near(sum(b.volume), 1.0, "Kokkos resync with pins conservation");
     compare(a.volume, b.volume, "resync with pins CPU/Kokkos parity", 2e-9);
@@ -1882,11 +2080,13 @@ void externalVolumeResync() {
     device_solver.initialize(m, b, o);
     cpu.advance(0, 1);
     device_solver.advance(0, 1);
+    device_solver.ensureHost(ISurfaceSolver::kHostAll);
     a.volume[0] = b.volume[0] = 1.0;
     cpu.resyncFromVolumes(1);
     device_solver.resyncFromVolumes(1);
     cpu.advance(1, 2);
     device_solver.advance(1, 2);
+    device_solver.ensureHost(ISurfaceSolver::kHostAll);
     near(sum(a.volume), 1.0, "CPU external transfer conservation");
     near(sum(b.volume), 1.0, "Kokkos external transfer conservation");
     require(a.volume[0] < 1.0 && b.volume[0] < 1.0, "external transfer activates faces");
@@ -1954,6 +2154,7 @@ void edgeConveyance() {
                     const auto lengths = cpu.inertialEdges().cell_lchar;
                     cpu.advance(0, .001);
                     kk.advance(0, .001);
+                    kk.ensureHost(ISurfaceSolver::kHostAll);
                     compare(a.volume, b.volume, "conveyance initial volume");
                     compare(a.edge_flux, b.edge_flux, "conveyance initial flux");
                     double flux = 0, volume = 0;
@@ -1977,6 +2178,7 @@ void edgeConveyance() {
                         const auto before = b.volume;
                         cpu.advance(t, t + .017);
                         kk.advance(t, t + .017);
+                        kk.ensureHost(ISurfaceSolver::kHostAll);
                         compare(a.volume, b.volume, "runtime conveyance volume");
                         compare(a.edge_flux, b.edge_flux, "runtime conveyance flux");
                         near(sum(b.volume), 1.6, "conveyance water conservation");
@@ -2021,9 +2223,11 @@ void edgeConveyance() {
         kk.initialize(m, b, o);
         cpu.advance(0, .001);
         kk.advance(0, .001);
+        kk.ensureHost(ISurfaceSolver::kHostAll);
         std::fill(m.edge_conveyance.begin(), m.edge_conveyance.end(), .3);
         cpu.advance(.001, .002);
         kk.advance(.001, .002);
+        kk.ensureHost(ISurfaceSolver::kHostAll);
         compare(a.volume, b.volume, "conveyance inlet volume");
         compare(a.edge_flux, b.edge_flux, "conveyance inlet flux");
     }
@@ -2105,6 +2309,8 @@ int main(int argc, char** argv) {
         nodeExchange();
         externalVolumeResync();
         pinnedResync();
+        ledgerFold();
+        statisticsRefresh();
         sweChecks();
         sweRangeRefusal();
         auto initial = device(std::vector<double>{7., -3., 0.});

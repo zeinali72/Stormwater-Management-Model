@@ -1100,7 +1100,10 @@ public:
      * updates can change contents/invalidate views. No copy, reset, queue consumption, ownership
      * transfer or synchronization occurs in this query.
      */
-    const std::vector<double>& subcatchRecharge() const noexcept { return subcatch_recharge_; }
+    const std::vector<double>& subcatchRecharge() const noexcept {
+        ensureHostLedgers(ISurfaceSolver::kLedgerSubcatch);
+        return subcatch_recharge_;
+    }
     /**
      * @brief Move the pending recharge into @p out (m³ per subcatchment) and zero the
      * accumulator. @p out is sized to the accumulator (empty when the destination is not in
@@ -1115,8 +1118,10 @@ public:
      * duplicate delivery.
      */
     void drainSubcatchRecharge(std::vector<double>& out) {
+        ensureHostLedgers(ISurfaceSolver::kLedgerSubcatch);
         out = subcatch_recharge_;
         std::fill(subcatch_recharge_.begin(), subcatch_recharge_.end(), 0.0);
+        ledgersChangedOnHost(ISurfaceSolver::kLedgerSubcatch);
     }
     /**
      * @brief Cell → containing subcatchment index (-1 = none). Empty unless the SUBCATCH_AQUIFER
@@ -1151,6 +1156,7 @@ public:
     void restoreInfiltration(const std::vector<double>& cumulative, double elapsed) {
         infil_cum_applied_ = cumulative;
         infil_elapsed_ = elapsed;
+        ledgersChangedOnHost(ISurfaceSolver::kLedgerCumulative);
     }
     /**
      * @brief Borrow actually applied cumulative infiltration depth.
@@ -1159,7 +1165,10 @@ public:
      * corresponding producer updates can change contents/invalidate views. No copy, reset, queue
      * consumption, ownership transfer or synchronization occurs in this query.
      */
-    const std::vector<double>& infilCumulative() const noexcept { return infil_cum_applied_; }
+    const std::vector<double>& infilCumulative() const noexcept {
+        ensureHostLedgers(ISurfaceSolver::kLedgerCumulative);
+        return infil_cum_applied_;
+    }
     /// Frozen ground on the mesh ([2D_FROZEN_GROUND]): per-cell slab enthalpy (J/m2) and the
     /// infiltration factor the held rates were scaled by. Both empty when the model is off.
     const std::vector<double>& frozenGroundEnthalpy() const noexcept {
@@ -1189,7 +1198,41 @@ public:
      * producer updates can change contents/invalidate views. No copy, reset, queue consumption,
      * ownership transfer or synchronization occurs in this query.
      */
-    const std::vector<double>& couplingCumulative() const noexcept { return coupling_cum_applied_; }
+    const std::vector<double>& couplingCumulative() const noexcept {
+        ensureHostLedgers(ISurfaceSolver::kLedgerCumulative);
+        return coupling_cum_applied_;
+    }
+    /**
+     * @brief Make the host copies of the named ledger groups current (ISurfaceSolver::LedgerField).
+     * @note Plan S3: a backend that keeps the ledgers on the device copies them back here; the
+     * accessors above call it, so a reader through them never sees a stale array. No-op for a
+     * backend that adds into the host arrays directly.
+     */
+    void ensureHostLedgers(unsigned fields) const noexcept {
+        if (solver_)
+            solver_->ensureHost(fields);
+    }
+    /// Tell the backend that the host rewrote the named ledger groups (a restore, a zeroing).
+    void ledgersChangedOnHost(unsigned fields) noexcept {
+        if (solver_)
+            solver_->ledgersChangedOnHost(fields);
+    }
+    /**
+     * @brief Make the named surface arrays current on the host (ISurfaceSolver::HostField).
+     * @note Plan S4: a device backend keeps volume, head, depth, edge_flux and its momentum
+     * between publications; a whole-array reader (the 30 s refresh, the report, the API, a
+     * checkpoint) calls this first. No-op for a backend that writes the host arrays itself.
+     */
+    void ensureHostSurface(unsigned fields) const noexcept {
+        if (solver_)
+            solver_->ensureHost(fields);
+    }
+    /// The same for the registered reader cells only: coupling, outfall and boundary cells, and
+    /// the boundary slots of edge_flux, for the readers that run between windows.
+    void ensureHostCells(unsigned fields) const noexcept {
+        if (solver_)
+            solver_->ensureHostCells(fields);
+    }
     /// Borrow the solver's latest signed point volumes for diagnostics, including a completed
     /// advance whose live seal refused. No posting, queue consumption or reconstruction.
     const std::vector<double>& couplingExchangeVolumes() const noexcept;
@@ -1713,6 +1756,10 @@ private:
     std::vector<CouplingPoint> coupling_points_;
     OutfallExchange outfall_exchange_;
     bool outfall_state_changed_ = false;
+    /// Plan S4: the device already holds the pending outfall edits (uploaded when they were made),
+    /// so the window start need not upload them again. Not a checkpoint field: a restored flag
+    /// above uploads at the window start as before.
+    bool pinned_edits_uploaded_ = false;
     /// Non-outfall coupling points only — the live in-marcher exchange list.
     /// Stable storage that state_.node_coupling points at; built once in
     /// initialize().

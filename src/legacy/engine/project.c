@@ -969,6 +969,7 @@ void setDefaults() {
     RptFlags.input = FALSE;
     RptFlags.continuity = TRUE;
     RptFlags.flowStats = TRUE;
+    RptFlags.statsCount = 0; // ALL
     RptFlags.controls = FALSE;
     RptFlags.subcatchments = FALSE;
     RptFlags.nodes = FALSE;
@@ -982,7 +983,6 @@ void setDefaults() {
     Temp.elev = 0.0;
     Temp.anglat = 40.0;
     Temp.dtlong = 0.0;
-    Temp.interp = LEGACY_INTERP;
     Temp.tmax = MISSING;
 
     // Wind speed data

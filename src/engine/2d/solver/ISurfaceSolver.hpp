@@ -150,6 +150,134 @@ public:
      */
     virtual void syncPinnedVolumes(double t0) { (void)t0; }
 
+    /// Cells per block of the mass-balance fold. SurfaceRouter2D::accumulateMassBalance forms each
+    /// domain total as block partials summed in cell order and added in block order; a backend
+    /// that folds the ledgers on its device (foldLedgers) forms the same partials, so the totals
+    /// keep their bits whichever side adds the cells.
+    static constexpr int kLedgerBlock = 4096;
+
+    /// Ledger groups a backend may keep resident: the masks of ensureHost and ledgersChangedOnHost.
+    enum LedgerField : unsigned {
+        kLedgerApplied = 1u << 0,    ///< state.infil_applied, coupling_applied, evap_loss_total
+        kLedgerCumulative = 1u << 1, ///< the bound cumulative infiltration and coupling per cell
+        kLedgerMemory = 1u << 2,     ///< the bound infiltration applied since the last refresh
+        kLedgerSubcatch = 1u << 3,   ///< the bound recharge per subcatchment
+        kLedgerAll = 0xFu
+    };
+
+    /// Surface arrays a device backend keeps resident between publications (plan S4): the masks
+    /// of ensureHost (whole arrays) and ensureHostCells (the registered reader cells only). They
+    /// share the mask space with LedgerField.
+    enum HostField : unsigned {
+        kHostVolume = 1u << 8,
+        kHostHead = 1u << 9,
+        kHostDepth = 1u << 10,
+        kHostEdgeFlux = 1u << 11, ///< state.edge_flux; ensureHostCells refreshes the boundary slots
+        kHostMomentum = 1u << 12, ///< the FULL_SWE cell momentum behind publishMomentumVelocity
+        kHostStats = 1u << 13,    ///< the stat_* envelopes and cell_continuity_err (plan S5)
+        kHostVelocity = 1u << 14, ///< face_vx, face_vy
+        kHostSpanStart = 1u << 15, ///< old_volume, old_depth: the continuity span's start
+        kHostSurface = 0xFF00u,
+        kHostAll = kLedgerAll | kHostSurface
+    };
+
+    /// The router's ledgers a backend may hold on the device (bindLedgers). The router owns the
+    /// vectors; a null pointer or an empty vector means the ledger is not tracked.
+    struct LedgerBindings {
+        /// Applied infiltration depth per cell (m), cumulative over the run.
+        std::vector<double>* infil_cumulative = nullptr;
+        /// Applied infiltration depth per cell (m) since the last refresh (the memory).
+        std::vector<double>* infil_applied_since = nullptr;
+        /// Signed exchange volume per cell (m³), cumulative.
+        std::vector<double>* coupling_cumulative = nullptr;
+        /// Pending recharge per subcatchment (m³).
+        std::vector<double>* subcatch_recharge = nullptr;
+        /// Cell -> subcatchment, -1 for none.
+        const std::vector<int>* cell_subcatch = nullptr;
+    };
+
+    /// One mass-balance fold (plan S3). The backend adds its pending applied ledgers into the bound
+    /// cumulative arrays on the device and writes the window's infiltration volume and storage as
+    /// block partials, kLedgerBlock cells each in cell order, into slots 1 and 2 of every 4-double
+    /// block of `block_partials`: the layout of SurfaceRouter2D::accumulateMassBalance.
+    struct LedgerFold {
+        double* block_partials = nullptr; ///< 4 doubles per block; the backend writes slots 1 and 2
+        int nblocks = 0;                  ///< (cells + kLedgerBlock - 1) / kLedgerBlock
+        bool infiltration = false;        ///< the router books infiltration this run
+    };
+
+    /**
+     * @brief Hand a backend the router's ledgers so it can keep them on the device.
+     * @note The default keeps every ledger on the host (the CPU marcher adds into the state
+     * arrays directly). A backend stores the pointers and mirrors the vectors lazily.
+     */
+    virtual void bindLedgers(const LedgerBindings& bindings) { (void)bindings; }
+
+    /**
+     * @brief Fold the pending applied ledgers on the device, once per mass-balance read.
+     * @return false when the backend holds no ledgers; the router then runs its host pass over
+     * state.infil_applied, state.coupling_applied and state.volume as before.
+     * @note A backend that returns true has consumed the pending applied depths and volumes
+     * (host-written entries at pinned cells included), added them to the bound cumulative arrays
+     * and the evaporation total, and filled the partials.
+     */
+    virtual bool foldLedgers(const LedgerFold& fold) {
+        (void)fold;
+        return false;
+    }
+
+    /**
+     * @brief Make the host copies of the named ledger groups current.
+     * @note Readers of a bound array, of state.infil_applied, state.coupling_applied or
+     * evap_loss_total call this first. For kLedgerApplied a device backend drains its pending
+     * values into the state arrays as its publish used to, so a direct driver sees the same
+     * values; the next fold then takes the state arrays whole. The default is a no-op.
+     */
+    virtual void ensureHost(unsigned fields) noexcept { (void)fields; }
+
+    /**
+     * @brief Tell a backend that the host rewrote the named ledger groups (restore, zeroing).
+     * @note The backend uploads the bound arrays again, or marks the state arrays as pending for
+     * the next fold (kLedgerApplied). The default is a no-op.
+     */
+    virtual void ledgersChangedOnHost(unsigned fields) noexcept { (void)fields; }
+
+    /**
+     * @brief Name the cells host readers touch between publications (plan S4, section 6.5).
+     * @note The router registers every coupling point's cell and vertex stencil and the outfall
+     * cells; a backend adds its pinned and boundary cells. ensureHostCells then gathers only
+     * these. The default ignores the list (the host arrays are the backend's own).
+     */
+    virtual void registerHostCells(const std::vector<int>& cells) { (void)cells; }
+
+    /**
+     * @brief Make the named HostField arrays current at the registered cells only (and
+     * state.edge_flux at the boundary slots), for the readers that run between windows.
+     * @note A whole-array reader calls ensureHost instead. The default is a no-op.
+     */
+    virtual void ensureHostCells(unsigned fields) noexcept { (void)fields; }
+
+    /**
+     * @brief Snapshot volume and depth on the device as the start of a continuity span
+     * (SurfaceStateData::save_state), plan S5.
+     * @return false when the backend keeps no device copies: the router runs the host save_state.
+     */
+    virtual bool saveStateOnDevice() { return false; }
+
+    /**
+     * @brief The 30 s refresh on the device (plan S5): the per-cell continuity residual over
+     * @p dt against the saved start of the span, the cell velocity (the least squares of the edge
+     * fluxes, or the published momentum under FULL_SWE) and the statistics envelopes over
+     * @p span, with state.stat_elapsed advanced by @p span. The same expressions in the same
+     * order as computeCellContinuity, computeFaceVelocity and SurfaceStateData::update_statistics.
+     * @return false when unsupported: the router runs the host path.
+     */
+    virtual bool refreshStatisticsOnDevice(double dt, double span) {
+        (void)dt;
+        (void)span;
+        return false;
+    }
+
     /**
      * @brief Publish the cell velocity of a momentum-carrying closure into state.face_vx/face_vy.
      *
